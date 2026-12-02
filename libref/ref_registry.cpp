@@ -1078,6 +1078,8 @@ static const RadOperandSpec oLnMod[] = { OPD("x"), OPD("s"), OPD("cu_seqlens"), 
 /* `act` is the gate's activation, "tanh" (the default) or "none". */
 static const RadParamSpec pTableAdd[] = { P_INT("M"), P_INT("n"), P_INT("L"), P_STR("dtype") };
 static const RadOperandSpec oTableAdd[] = { OPD("x"), WGT("t"), OUT("y") };
+static const RadParamSpec pRowRms[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
+static const RadOperandSpec oRowRms[] = { OPD("x"), OUT("s") };
 static const RadParamSpec pMixRows[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_STR("dtype") };
 static const RadParamSpec pChanStats[] = { P_INT("M"), P_INT("n"), P_STR("mode"), P_INTO("var"),
                                            P_F64O("eps"), P_STR("dtype") };
@@ -1651,6 +1653,10 @@ static const RadOpSchema kSchemas[] = {
 { "table_add", ARR(pTableAdd), ARR(oTableAdd),
   "y[r, l n + c] = x[r, c] + t[l, c]: a shared modulation row plus each of L learned rows, f32 sum "
   "rounded once; `M` is y's rows." },
+{ "row_rms", ARR(pRowRms), ARR(oRowRms),
+  "s[m] = sqrt(sum_n x[m, n]^2 / n + eps): the root-mean-square an rmsnorm would have divided row "
+  "m by, kept as a value instead of a divisor. f32 sum of squares in ascending n; `eps` is INSIDE "
+  "the root, so an all-zero row is sqrt(eps). `s` is f32 [M], unrounded; `M` is x's rows." },
 { "chan_stats", ARR(pChanStats), ARR(oChanStats),
   "a latent through per-channel statistics held as weights: `denorm` y = rd(rd(x std) + mean), "
   "`norm` y = rd(rd(x - mean) / std); std is `s`, or sqrt(s + eps) with `var` 1, each statistic "
@@ -3078,6 +3084,8 @@ SIMPLE("ref_mul_weight", "mul_weight", "elem", "x * a scalar or one-row weight",
        ref_mul_weight),
 SIMPLE("ref_table_add", "table_add", "elem", "a row plus each of L table rows", DT_FLOAT,
        ref_table_add),
+SIMPLE("ref_row_rms", "row_rms", "elem", "each row's root-mean-square, f32", DT_FLOAT,
+       ref_row_rms),
 SIMPLE("ref_mix_rows", "mix_rows", "elem", "a weighted sum of k consecutive rows", DT_FLOAT,
        ref_mix_rows),
 SIMPLE("ref_chan_stats", "chan_stats", "elem", "per-channel statistics held as weights",

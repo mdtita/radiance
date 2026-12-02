@@ -127,7 +127,7 @@ int         avx_par_force(int threads);
     X(embed_lookup_planes)                                                                       \
     X(lora_shrink)          X(lora_expand)          X(lora_expand_mm)                             \
     /* ---- attention */                                                                          \
-    X(attn_paged)           X(attn_paged_sink)      X(attn_paged_rel)       X(attn_dense)           X(attn_dense_ref) X(attn_cross) X(attn_na3d) X(table_add) X(mix_rows) X(chan_stats) X(kv_store) X(kv_store_streamed) X(kv_resolve)             X(rope)               \
+    X(attn_paged)           X(attn_paged_sink)      X(attn_paged_rel)       X(attn_dense)           X(attn_dense_ref) X(attn_cross) X(attn_na3d) X(table_add) X(mix_rows) X(chan_stats) X(row_rms) X(kv_store) X(kv_store_streamed) X(kv_resolve)             X(rope)               \
     X(rope_table)           X(qk_norm_rope)         X(qsa_block_key)        X(attn_local_rel)     \
     X(qsa_score)            X(qsa_select)           X(qsa_tail_store)       X(qsa_work)           \
     X(sam_attn)             \

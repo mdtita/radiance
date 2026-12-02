@@ -837,6 +837,8 @@ static const RadParamSpec pLnMod[]   = { P_INT("M"), P_INT("n"), P_F64("eps"), P
 static const RadOperandSpec oLnMod[] = { OPD("x"), OPD("s"), OPD("cu_seqlens"), OUT("y") };
 static const RadParamSpec pTableAdd[] = { P_INT("M"), P_INT("n"), P_INT("L"), P_STR("dtype") };
 static const RadOperandSpec oTableAdd[] = { OPD("x"), WGT("t"), OUT("y") };
+static const RadParamSpec pRowRms[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
+static const RadOperandSpec oRowRms[] = { OPD("x"), OUT("s") };
 static const RadParamSpec pMixRows[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_STR("dtype") };
 static const RadParamSpec pChanStats[] = { P_INT("M"), P_INT("n"), P_STR("mode"), P_INTO("var"),
                                            P_F64O("eps"), P_STR("dtype") };
@@ -1692,6 +1694,9 @@ static const RadOpSchema kSchemas[] = {
   "modulation row of `s` ([n_seq, >= n] at its own pitch)." },
 { "table_add", ARR(pTableAdd), ARR(oTableAdd),
   "y[r, l n + c] = x[r, c] + t[l, c], f32 sum rounded once." },
+{ "row_rms", ARR(pRowRms), ARR(oRowRms),
+  "s[m] = sqrt(sum_n x[m, n]^2 / n + eps), the divisor an rmsnorm would have used kept as a value: "
+  "f32 sum of squares, `eps` inside the root, and `s` is f32 [M] whatever `x`'s dtype." },
 { "chan_stats", ARR(pChanStats), ARR(oChanStats),
   "per-channel statistics held as weights: denorm rd(rd(x std) + mean), norm rd(rd(x - mean) / "
   "std)." },
@@ -2628,6 +2633,8 @@ SIMPLE("avx_mix_rows", "mix_rows", "elem", "a weighted sum of k consecutive rows
        L(mix_rows)),
 SIMPLE("avx_chan_stats", "chan_stats", "elem", "per-channel statistics held as weights",
        DT_FLOAT, L(chan_stats)),
+SIMPLE("avx_row_rms", "row_rms", "elem", "each row's root-mean-square, f32", DT_FLOAT,
+       L(row_rms)),
 SIMPLE("avx_timestep_embed", "timestep_embed", "elem", "sinusoidal timestep embedding", DT_FLOAT,
        L(timestep_embed)),
 SIMPLE("avx_gather_rows2", "gather_rows2", "elem", "rows from two sources by a signed index",

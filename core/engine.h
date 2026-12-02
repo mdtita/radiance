@@ -753,6 +753,9 @@ private:
     /* The StepSlots and end-of-generation ids on every rank, and the pinned host copy of rank 0's
      * slots the step reads back (sched/advance.h). */
     int  step_state_init();
+    /* The looped adapter's folded table onto every rank, after the ranks have addresses and before
+     * the first step can read one. Does nothing at all when no adapter was loaded. */
+    int  loop_upload();
     void step_state_fini();
     StepSlot*            slots_host_ = nullptr;
 

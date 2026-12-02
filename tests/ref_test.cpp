@@ -2530,6 +2530,9 @@ TEST(op_vocabulary) {
          * per-layer table added to every row, a learned mix of consecutive rows, and the VAE's
          * channel statistics. */
         "attn_cross", "table_add", "mix_rows", "chan_stats",
+        /* A row's root-mean-square kept as a value rather than a divisor (the ported model's
+         * per-row gate scale). */
+        "row_rms",
         /* LTX-2's: its rotary over fractional coordinates, the per-head gate and the guided
          * sampler step. */
         "rope_split", "head_gate", "ltx_guide",
@@ -13974,6 +13977,9 @@ std::vector<Geo> geometries() {
         G("table_add", "M", 3, a.i("M", R).i("n", 8).i("L", 3).s("dtype", "f32")),
         G("mix_rows", "M", 3, a.i("M", R).i("n", 8).i("k", 4).s("dtype", "f32")),
         G("chan_stats", "M", 3, a.i("M", R).i("n", 8).s("mode", "norm").s("dtype", "f32")),
+        /* The reduction is the whole op here, so `n` is wider than the elementwise rows take it
+         * (8 is one vector); bf16 is the only dtype the device row serves. */
+        G("row_rms", "M", 3, a.i("M", R).i("n", 32).d("eps", 1e-6).s("dtype", "bf16")),
         G("rope_split", "M", 3, a.i("M", R).i("n_head", 2).i("head_dim", 8).i("dim", 16)
                                 .i("n_dims", 3).d("theta", 10000.0).s("max", "20 2048 2048")
                                 .s("dtype", "f32")),

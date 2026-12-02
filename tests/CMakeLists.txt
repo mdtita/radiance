@@ -251,6 +251,23 @@ foreach(t ${RAD_TESTS})
         target_compile_definitions(${n} PRIVATE RAD_NEMOTRON_TEST_AVX=1)
       endif()
     endif()
+    if(n STREQUAL "arch_test")
+      # The looped cases (flashnext_the_declared_loop_factors_are_the_ones_the_adapter_folds) declare
+      # Flash-Next against the recording builder and fold the published checkpoint in the same
+      # process. The two tables -- the `loop.*` buffers the plugin declares and the bytes
+      # core/loop/loop_adapter.cpp packs from `ckpt_final.*` -- only mean anything side by side, and
+      # `check_pack_against_declared` is what Engine::loop_upload runs between them before its first
+      # copy, so the test runs the same call rather than a transcription of it. The fold reads a
+      # safetensors file and nothing else: its closure is the loader, its reader, the two factor
+      # helpers it calls (the rotated-A fold and the shared-weight view) and the JSON DOM, and none of
+      # them reaches core/build/, so the fake ABI stays the only `rad_decl_*` in the binary.
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/loop/loop_adapter.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/share.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/encoding.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/lora/lora.cpp)
+      target_link_libraries(${n} PRIVATE rad_json rad_simd)
+    endif()
   elseif(n STREQUAL "r3d_iqr_test")
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp)
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
@@ -866,9 +883,9 @@ set(R4D_EMU_HIP ${R4D_DIR}/r4d_attn_paged_window.hip ${R4D_DIR}/r4d_pair_argmax_
                 ${R4D_DIR}/r4d_vit_muse.hip ${R4D_DIR}/r4d_posemb.hip ${R4D_DIR}/r4d_ple_conv_bf16.hip
                 ${R4D_DIR}/r4d_l2_clip_bf16.hip ${R4D_DIR}/r4d_attn_rel.hip ${R4D_DIR}/r4d_attn_res.hip ${R4D_DIR}/r4d_situ.hip
                 ${R4D_DIR}/r4d_inkling.hip ${R4D_DIR}/r4d_ds41_ggml_mr.hip
-                ${R4D_DIR}/r4d_ds41_walk.hip)
+                ${R4D_DIR}/r4d_ds41_walk.hip ${R4D_DIR}/r4d_gen.hip)
 set(R4D_EMU_TESTS attn pick norm escale qsa lora f32 mhc kda mla moefuse kvres
-                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
+                  dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr rowrms)
 set(R4D_EMU_BUILT OFF)
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   # No fiber switch for this ISA.
@@ -913,7 +930,7 @@ else()
                 ${R4D_EMU}/test_vit.cpp ${R4D_EMU}/test_sconv.cpp
                 ${R4D_EMU}/test_l2clip.cpp ${R4D_EMU}/test_rel.cpp ${R4D_EMU}/test_attnres.cpp
                 ${R4D_EMU}/test_inkling.cpp ${R4D_EMU}/test_ds41mr.cpp
-                ${R4D_EMU}/test_ds41walk.cpp ${R4D_EMU}/test_kvr.cpp)
+                ${R4D_EMU}/test_ds41walk.cpp ${R4D_EMU}/test_kvr.cpp ${R4D_EMU}/test_rowrms.cpp)
       get_filename_component(stem ${src} NAME_WE)
       set(lang "")
       if(src MATCHES "\\.hip$")
@@ -950,7 +967,7 @@ else()
   endif()
 endif()
 if(R4D_EMU_BUILT)
-  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr)
+  foreach(t pick norm escale qsa lora f32 mhc kda mla moefuse kvres dsa lili vit sconv l2clip rel attnres inkling ds41mr ds41walk kvr rowrms)
     add_test(NAME r4d_emu_${t} COMMAND ${CMAKE_BINARY_DIR}/tests/r4d_emu_${t})
   endforeach()
   # The attention cases take about 11 s, 7 of them in the two long prefills on the WMMA kernel,

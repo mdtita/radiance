@@ -159,6 +159,18 @@ struct QsaIndexer {
     void step_part(RadCtx* c, const RadBatch* batch, int part) const {
         (void)store_keys(c, batch, part);
     }
+
+    /* An extra pass of the looped core (arch/qwen4exp_fp8): this layer's selection, remade against
+     * that pass's own page table into the same `sel`, `nsel` and `sequ` the attention reads. The
+     * scores are the step's -- the indexer's key and tail caches are one per (sequence, layer),
+     * not one per pass, so the *blocks* a pass picks are pass 0's -- and what `qsa_select` turns
+     * them into is its table's page ids and its own length. Without this the pass's attention reads
+     * the trunk's page ids against a cache that has never seen them. One launch, and only for a
+     * step whose layer needed a selection at all: at decode heights within the exactness bound the
+     * attention reads the table itself (QsaIndexer::kQsaUnread), and a pass's attention does the
+     * same with its own. */
+    void reselect(RadCtx* c, const RadBatch* batch, const RadKVGroupBatch* atb,
+                  const int32_t* win_cu = nullptr) const;
 };
 
 inline int QsaIndexer::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
@@ -507,6 +519,48 @@ inline void QsaIndexer::step(RadCtx* c_, const ActQ& in, const RadBatch* batch,
                          hsc[0], hsc[1], hsc[2], hsc[3]);
         }
     }
+}
+
+inline void QsaIndexer::reselect(RadCtx* c_, const RadBatch* batch,
+                                 const RadKVGroupBatch* atb, const int32_t* win_cu) const {
+    if (!on() || !op_select || !w.sel || !atb || !atb->block_table) return;
+    const int64_t T = batch->n_tok, S = batch->n_seq;
+    /* The same live-block bound step() scored: an upper bound on the complete blocks a query of
+     * this step can have, the pitch staying declared (step(), above). */
+    const int64_t reach = (int64_t)batch->max_ctx_len + batch->n_tok + batch->n_spec + c.ratio;
+    int64_t live = reach / c.ratio + 1;
+    if (live > c.max_blocks) live = c.max_blocks;
+    if (live < 1) live = 1;
+    const int64_t PR = c.plane_rows > 0 ? c.plane_rows : T;
+    if (T > PR) {
+        /* The bound step() enforces in the trunk, stated for the pass: a window of a wide step is
+         * one sequence and the caller must hand the window's bounds. A pass that cannot select has
+         * no correct rows left to run with -- its attention would read the trunk's page ids against
+         * this pass's cache -- so the step fails instead of running silently wrong. */
+        if (S != 1 || !win_cu) {
+            rad_step_fail(c_, "qsa reselect: an extra pass of a step wider than the score plane "
+                              "must be one sequence with its window bounds (the caller's pcu)");
+            return;
+        }
+        for (int64_t w0 = 0;;) {
+            RAD_ISSUE_N(c_, op_select, PR,
+                        bcol_at(w.score, 0, c.max_blocks, 0, live, PR),
+                        praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                        brows(w.nc, S), praw(batch->positions + w0, RAD_I32, PR),
+                        praw(win_cu, RAD_I32, 2),
+                        brow_slice(w.sel, w0, PR, c.topk + 1), brow_slice(w.nsel, w0, PR, 1),
+                        brow_slice(w.sequ, w0, PR, 1));
+            if (w0 + PR >= T) break;
+            w0 = w0 + PR + PR <= T ? w0 + PR : T - PR;
+        }
+        return;
+    }
+    RAD_ISSUE_N(c_, op_select, T,
+                bcol_at(w.score, 0, c.max_blocks, 0, live, T),
+                praw2(atb->block_table, RAD_I32, S, atb->block_table_pitch),
+                brows(w.nc, S), praw(batch->positions, RAD_I32, T),
+                praw(batch->cu_seqlens, RAD_I32, S + 1),
+                brows(w.sel, T), brows(w.nsel, T), brows(w.sequ, T));
 }
 
 }  /* namespace arch */

@@ -16,6 +16,13 @@
 #include <dlfcn.h>
 #include <sstream>
 #include <thread>
+#include <unistd.h>
+/* The adapter's own fold. The looped cases below hold the buffers this plugin declares against the
+ * bytes `ckpt_final.*` actually packs to, which is the check `Engine::loop_upload()` runs before
+ * its first copy, so the loader's declaration is in this process. tests/CMakeLists.txt compiles
+ * core/loop/loop_adapter.cpp in for it; nothing there reaches core/build/, so the fake ABI below
+ * stays the only `rad_decl_*` the binary holds. */
+#include "../core/loop/loop_adapter.h"
 
 /* ==================================================================== the plugin under test */
 #include "../arch/qwen35_bf16/qwen35_bf16.cpp"
@@ -12822,6 +12829,197 @@ std::vector<const RecIssue*> issues_of(const RadBuilder& b, const RadCtx& c, con
     return v;
 }
 
+/* --- the looped adapter's declared table ---------------------------------------------
+ * The published deployment, as `ckpt_final.json` describes it: a 16-step core over model layers
+ * [16, 32) of a 40-layer model with eight LoRA'd coda layers behind it, at the ranks the sidecar
+ * names. The catalogue counts are the interval rule's own answer over that window -- layers 19, 23,
+ * 27 and 31 are full attention, the other twelve are delta-net -- which is exactly what the arch
+ * compares itself against before it lays a byte out, so a view that disagrees is refused rather
+ * than served. */
+RadLoopAdapter published_adapter(int passes) {
+    RadLoopAdapter la{};
+    la.core_start = 16; la.core_end = 32; la.core_len = 16;
+    la.max_passes = 8;  la.num_passes = passes; la.t_max = -1;
+    la.entry_rank = 128; la.mixer_rank = 128; la.lora_rank = 16;
+    la.router_lora_rank = 16; la.coda_lora_rank = 16; la.lora_alpha = 32.0;
+    la.coda_lora_layers = 8;
+    la.n_core_gdn_steps = 12; la.n_core_qsa_steps = 4; la.n_coda_layers = 8;
+    return la;
+}
+
+/* The same model whole, at the widths its factors are a function of: 40 layers, 512 routed experts
+ * and a 640-wide shared one, both already in `qwen4exp_meta`. `layer_types` is dropped rather than
+ * retyped to 40 names, because the interval rule the adapter counts with is the one that builds the
+ * layers (`check_layer_schedule` then states nothing instead of naming eight layers). */
+MetaKV q4_published() {
+    MetaKV k(qwen4exp_meta());
+    k.drop("layer_types");
+    k.m.n_layers = 40;
+    return k;
+}
+
+/* The same adapter over the eight-layer fixture, at the cheapest window that is still a whole
+ * deployment: layers [0, 6) as the core, which holds one attention layer (3) among five delta-net
+ * ones, and layers 6 and 7 as the coda's two LoRA'd layers, 7 of them attention. Six of the
+ * published sixteen steps is enough to exercise the pass-dependent declares without declaring 512
+ * experts forty times over. */
+RadLoopAdapter small_adapter(int passes) {
+    RadLoopAdapter la{};
+    la.core_start = 0; la.core_end = 6; la.core_len = 6;
+    la.max_passes = 8; la.num_passes = passes; la.t_max = -1;
+    la.entry_rank = 128; la.mixer_rank = 128; la.lora_rank = 16;
+    la.router_lora_rank = 16; la.coda_lora_rank = 16; la.lora_alpha = 32.0;
+    la.coda_lora_layers = 2;
+    la.n_core_gdn_steps = 5; la.n_core_qsa_steps = 1; la.n_coda_layers = 2;
+    return la;
+}
+
+/* The catalogue's three counts, counted over the window and the coda the fixture is building rather
+ * than copied from the published file. The arch compares these against its own answer for the layers
+ * it is about to declare and refuses a view that describes a different model, so a synthetic window
+ * carrying the checkpoint's counts is refused for a reason that has nothing to do with what the case
+ * asserts -- and a window with no attention layer in it is unreachable at all unless its counts say
+ * so, because the counts are checked before the window is. */
+void fill_site_counts(RadLoopAdapter& la, const RadModelMeta& m) {
+    const int64_t interval = std::strtoll(rad_meta_gets(&m, "full_attention_interval", "0"),
+                                          nullptr, 10);
+    la.n_core_gdn_steps = 0; la.n_core_qsa_steps = 0;
+    for (int64_t l = la.core_start; l < la.core_end; ++l) {
+        if (rad::arch::is_full_attention(l, interval)) ++la.n_core_qsa_steps;
+        else ++la.n_core_gdn_steps;
+    }
+    la.n_coda_layers = (int32_t) std::min<int64_t>(la.coda_lora_layers, m.n_layers - la.core_end);
+}
+
+/* `kit` hands every KV group one and the same block table, which is right for a step that reads one
+ * cache and useless for a case that asks *whose* table an op read. This gives every group a table of
+ * its own -- same shape, same contents, another address -- so the pointer an op carries names the
+ * cache it read. A pass that read the trunk's table under its own group's name is then a different
+ * address in the failure, instead of the same number from the wrong cache. */
+std::vector<int32_t*> distinct_tables(Kit& k, const RadBuilder& b, int64_t n_seq) {
+    const size_t n = b.kv_groups.size();
+    const int64_t pitch = k.kv.empty() ? 0 : k.kv[0].block_table_pitch;
+    CHECK(n == k.kv.size());
+    CHECK(pitch > 0);
+    if (n != k.kv.size() || pitch <= 0) return {};
+    const size_t old = k.table.size();
+    k.table.resize(old + n * (size_t) (n_seq * pitch), 1);
+    std::vector<int32_t*> at(n, nullptr);
+    for (size_t g = 0; g < n; ++g) {
+        at[g] = k.table.data() + old + (size_t) (g * n_seq * pitch);
+        k.kv[g].block_table = at[g];
+    }
+    return at;
+}
+
+/* One op's reference to an attention cache: the group its KV operand names, with the layer bound to
+ * it, and the group whose block table the op carries. In the arch both come out of one
+ * `kv_batch(batch, group)` lookup, so they cannot name different caches; the table is the one that
+ * answers the question the two cases below ask, and it is the only name a `qsa_select` carries. */
+struct CacheRead { size_t kv = 0, table = 0; int64_t layer = -1; };
+
+CacheRead cache_read(const RecIssue& is, const RadBuilder& b, const std::vector<int32_t*>& at) {
+    CacheRead r;
+    for (const RadOperand& o : is.opd) {
+        if (o.kind == RAD_OPK_KV) {
+            const size_t g = o.handle;
+            if (!r.kv && g >= 1 && g <= b.kv_groups.size() &&
+                b.kv_groups[g - 1].name.rfind("kv_attn", 0) == 0) { r.kv = g; r.layer = o.offset; }
+        } else if (o.kind == RAD_OPK_RAW) {
+            for (size_t g = 0; g < at.size(); ++g)
+                if (o.raw == at[g]) { r.table = g + 1; break; }
+        }
+    }
+    return r;
+}
+
+size_t kv_group_by_name(const RadBuilder& b, const std::string& n) {
+    for (size_t g = 0; g < b.kv_groups.size(); ++g) if (b.kv_groups[g].name == n) return g + 1;
+    return 0;
+}
+
+/* A declared buffer's bytes: its extents' product at its dtype, which is the product
+ * `Builder::finish` sizes an arena slice by and the number the upload compares against a factor's.
+ * -1 for a name the graph does not carry, so a missing buffer fails a check as -1 rather than as a
+ * null dereference. */
+int64_t rec_bytes(const RadBuilder& b, const char* name) {
+    const RecBuf* r = find_b(b, name);
+    if (!r) return -1;
+    int64_t n = 1;
+    for (uint32_t i = 0; i < r->d.rank; ++i) n *= r->d.shape[i];
+    return rad_dtype_bytes(r->d.dtype, n);
+}
+
+int rec_dtype(const RadBuilder& b, const char* name) {
+    const RecBuf* r = find_b(b, name);
+    return r ? (int) r->d.dtype : -1;
+}
+
+/* Every declared buffer whose name the adapter's contract owns, as `Engine::loop_upload()` hands
+ * them to the two-way check (core/engine_bringup.cpp): name, dtype, bytes. */
+std::vector<rad::loop::DeclaredFactor> declared_loop_buffers(const RadBuilder& b) {
+    std::vector<rad::loop::DeclaredFactor> v;
+    for (const RecBuf& x : b.bufs) {
+        if (!rad::loop::loop_buffer_key(x.name).starts_with("loop.")) continue;
+        v.push_back({ x.name, (int) x.d.dtype, rec_bytes(b, x.name.c_str()) });
+    }
+    return v;
+}
+
+/* A lint finding reduced to the pair that identifies it. `lint_step` writes
+ * "pass 0 issue 187 (lora_expand, op 473) operand 3: span past 'loop.entry_scale' (offset 0, ...)";
+ * the pass, the issue index, the op handle and the operand are all positions in one graph, and a
+ * looped graph declares more buffers and therefore issues the same trunk work on different handles
+ * at different issue numbers. The buffer named and the op that named it are the two things that say
+ * which finding it is, which is what this and
+ * flashnext_a_looped_core_lints_no_more_than_the_trunk_does compare. A finding that names no buffer
+ * ("buffer handle out of range") keeps its own wording, digits masked, so it still cannot hide. */
+std::string finding_key(const std::string& f) {
+    const size_t open = f.find('(');
+    const size_t comma = open == std::string::npos ? std::string::npos : f.find(',', open);
+    std::string op = (open != std::string::npos && comma != std::string::npos)
+                         ? f.substr(open + 1, comma - open - 1)
+                         : std::string("<null op>");
+    std::string buf;
+    const size_t q = f.find('\'');
+    if (q != std::string::npos) {
+        const size_t e = f.find('\'', q + 1);
+        if (e != std::string::npos) buf = f.substr(q + 1, e - q - 1);
+    }
+    if (buf.empty()) {
+        buf = f.substr(f.find_last_of(':') + 1);
+        for (char& ch : buf) if (std::isdigit((unsigned char) ch)) ch = '#';
+    }
+    return buf + "@" + op;
+}
+
+/* The findings of one step as the sorted set of those keys. */
+std::vector<std::string> finding_keys(const std::vector<std::string>& f) {
+    std::vector<std::string> v;
+    for (const std::string& x : f) v.push_back(finding_key(x));
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
+/* A step's findings against a set of expected `buffer@op` keys. Every finding outside the set is
+ * printed verbatim and counted, and so is every key the set expected and the step did not report:
+ * the two directions are separate checks, so a case cannot pass by matching a baseline that moved. */
+void check_finding_keys(const char* what, const std::vector<std::string>& raw,
+                        const std::vector<std::string>& want) {
+    const std::vector<std::string> got = finding_keys(raw);
+    const std::set<std::string> g(got.begin(), got.end()), w(want.begin(), want.end());
+    int added = 0, dropped = 0;
+    for (const std::string& s : raw)
+        if (!w.count(finding_key(s))) { fprintf(stderr, "    %s: %s\n", what, s.c_str()); ++added; }
+    for (const std::string& s : w)
+        if (!g.count(s)) { fprintf(stderr, "    %s: expected '%s' and it did not appear\n", what, s.c_str()); ++dropped; }
+    CHECK_EQ(added, 0);
+    CHECK_EQ(dropped, 0);
+}
+
+bool readable_file(const std::string& p) { return access(p.c_str(), R_OK) == 0; }
+
 }  /* namespace */
 
 /* Flash-Next's engine steps lint clean at one, two and four ranks: decode, a prefill chunk after
@@ -12966,6 +13164,7 @@ TEST(flashnext_a_looped_core_declares_one_attention_cache_per_pass_after_the_fir
     const RadModelMeta& meta = *mk.meta();
     size_t base = 0;
     std::vector<std::string> base_names;
+    std::set<std::string> plain, one;      /* the declared buffers with no adapter, and at T = 1 */
     uint64_t h[4] = {};
     /* The eight-layer fixture keeps full attention at 3 and 7 (`full_attention_interval` 4), so the
      * whole model is a legal looped window and both attention layers sit inside it. */
@@ -12976,15 +13175,19 @@ TEST(flashnext_a_looped_core_declares_one_attention_cache_per_pass_after_the_fir
         RadLoopAdapter la{};
         la.core_start = 0; la.core_end = meta.n_layers; la.core_len = meta.n_layers;
         la.max_passes = 8; la.num_passes = t > 0 ? t : 1;
+        la.entry_rank = 128; la.mixer_rank = 128; la.lora_rank = 16; la.lora_alpha = 32.0;
+        fill_site_counts(la, meta);      /* the whole model is the core and nothing is the coda */
         if (t > 0) ctx.loop_adapter = &la;
         REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
         h[t] = graph_hash(b);
         if (t == 0) {
             base = b.kv_groups.size();
             for (const RecKV& k : b.kv_groups) base_names.push_back(k.name);
+            for (const RecBuf& r : b.bufs) plain.insert(r.name);
             CHECK(base >= 3);
             continue;
         }
+        for (const RecBuf& r : b.bufs) if (t == 1) one.insert(r.name);
         CHECK_EQ(b.kv_groups.size(), base + (size_t)(t - 1));   /* T = 1 adds no group */
         for (size_t g = 0; g < base; ++g) CHECK_EQ(b.kv_groups[g].name, base_names[g]);
         REQUIRE(base_names[0] == "kv_attn");
@@ -13019,6 +13222,15 @@ TEST(flashnext_a_looped_core_declares_one_attention_cache_per_pass_after_the_fir
             CHECK_PASSES(b, v);
         }
     }
+    /* A one-pass, coda-less view has no entry chain, no mixers and no coda sites, so nothing it
+     * declares should be missing from the plain graph -- yet the two hash differently. The names the
+     * view adds are printed, because the difference is the finding: `loop.slot.0` is declared whenever
+     * an adapter is attached, and at this depth its only readers -- the pass mixers and the coda's
+     * sites -- are both absent. Either that declare belongs under the same guard as the mixers', or
+     * the header's claim that a plugin reading this view "declares nothing extra for it" does not hold
+     * at `num_passes` 1. */
+    for (const std::string& n : one)
+        if (!plain.count(n)) fprintf(stderr, "    the one-pass view declares '%s'\n", n.c_str());
     CHECK_EQ(h[0], h[1]);
     CHECK(h[1] != h[2]);
     CHECK(h[2] != h[3]);
@@ -13026,7 +13238,10 @@ TEST(flashnext_a_looped_core_declares_one_attention_cache_per_pass_after_the_fir
 }
 
 /* A looped window holding no attention layer has no history to divide between the passes, and an
- * empty KV group is a division by zero in the block manager, so the arch refuses by name. */
+ * empty KV group is a division by zero in the block manager, so the arch refuses by name. The
+ * catalogue counts have to describe that window for the refusal to be the one being asserted: a
+ * file claiming attention steps over a window that holds none is refused as a file and a model that
+ * disagree, which is a different message and happens first. */
 TEST(flashnext_a_looped_core_of_only_delta_net_layers_is_refused) {
     MetaKV mk = q4_small();
     const RadModelMeta& meta = *mk.meta();
@@ -13036,11 +13251,523 @@ TEST(flashnext_a_looped_core_of_only_delta_net_layers_is_refused) {
     RadLoopAdapter la{};
     la.core_start = 0; la.core_end = 3; la.core_len = 3;   /* layers 0..2: no attention among them */
     la.max_passes = 8; la.num_passes = 3;
+    la.entry_rank = 128; la.mixer_rank = 128; la.lora_rank = 16; la.lora_alpha = 32.0;
+    fill_site_counts(la, meta);        /* three delta-net steps, no attention step, no coda */
+    REQUIRE_EQ(la.n_core_qsa_steps, 0);
     ctx.loop_adapter = &la;
     int rc = RAD_OK;
     const std::string err = stderr_of([&] { rc = qwen4exp_fp8::declare(&b, &meta, &ctx); });
     CHECK_EQ(rc, RAD_E_UNSUPPORTED);
     CHECK(std::string::npos != err.find("every layer in it is a delta-net layer"));
+}
+
+/* The two independent derivations of the factor table, in one process. The fold in
+ * core/loop/loop_adapter.cpp computes the fifteen buffers from `ckpt_final.*`: which layers are
+ * delta-net and which attention from the tensor names, their K and N from the stored shapes, and
+ * every extent from the sidecar's ranks. This plugin computes the same table from the model's
+ * metadata and the adapter's view of the same file, because a factor operand's pitch, its row
+ * offset and its scale row all come from the declaration. Neither half can see the other, so the
+ * startup check that copies the bytes -- `check_pack_against_declared`, fed here exactly as
+ * `Engine::loop_upload()` feeds it -- is the only thing standing between a wrong offset and a model
+ * that generates fluent garbage. It is therefore the one case in this file that reads the real
+ * checkpoint, and it is skipped when the tree has no copy of it.
+ *
+ * The contract the check enforces is a namespace rule as much as a byte rule: a declared buffer
+ * whose name `rad::loop::loop_buffer_key()` maps into `loop.` is a buffer the upload fills from the
+ * checkpoint, so the fifteen factors plus `loop.slot.<N>` are the whole of it and nothing else may
+ * live there. Scratch the entry chain and the mixers keep for themselves -- a normed stream, a
+ * gate, a reduction -- is not a factor and has no source tensor, and a name of the form
+ * `loop.st` beside `loop.ws_gs` is reported by the check as a factor that never arrived, which is
+ * also how it would be reported at startup. */
+TEST(flashnext_the_declared_loop_factors_are_the_ones_the_adapter_folds) {
+    const char* env = std::getenv("RAD_LOOP_ADAPTER_REF");
+    const std::string dir = (env && *env) ? env : "/tmp/looped-adapter-ref";
+    if (!readable_file(dir + "/ckpt_final.json") || !readable_file(dir + "/ckpt_final.safetensors"))
+        SKIP("real-checkpoint case skipped: %s holds no readable ckpt_final.json / "
+             "ckpt_final.safetensors (set RAD_LOOP_ADAPTER_REF at a directory holding them)",
+             dir.c_str());
+
+    MetaKV mk = q4_published();
+    const RadModelMeta& meta = *mk.meta();
+    RadBuilder b;
+    b.encs = { { "draft_head", u2_head() } };
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    RadLoopAdapter la = published_adapter(2);
+    ctx.loop_adapter = &la;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    ctx.loop_adapter = nullptr;
+
+    const std::vector<rad::loop::DeclaredFactor> declared = declared_loop_buffers(b);
+    rad::loop::Adapter ad;
+    std::string err;
+    int rc = ad.load(dir, 2, &err);
+    if (rc != RAD_OK)
+        fprintf(stderr, "    the published checkpoint refused to load: %s\n", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    /* The view the arch declared against and the sidecar the fold read have to be the same file's
+     * answer, or the two tables disagree for a reason outside this test. */
+    CHECK_EQ((int)la.core_start, ad.config().core_start);
+    CHECK_EQ((int)la.core_end, ad.config().core_end);
+    CHECK_EQ((int)la.lora_rank, ad.config().lora_rank);
+    CHECK_EQ((int)la.coda_lora_rank, ad.config().coda_lora_rank);
+    CHECK_EQ((int)la.coda_lora_layers, ad.n_coda_layers());
+    CHECK_EQ((int)la.n_core_gdn_steps, ad.n_core_gdn_steps());
+    CHECK_EQ((int)la.n_core_qsa_steps, ad.n_core_qsa_steps());
+
+    std::vector<rad::loop::Adapter::PackedFactor> out;
+    err.clear();
+    rc = ad.pack(&out, &err);
+    if (rc != RAD_OK)
+        fprintf(stderr, "    the published checkpoint refused to pack: %s\n", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    REQUIRE_EQ(out.size(), (size_t)15);        /* the fifteen factors; the slot table packs nothing */
+
+    err.clear();
+    const int chk = rad::loop::check_pack_against_declared(out, declared, &err);
+    if (chk != RAD_OK)
+        fprintf(stderr, "    the declared table and the fold disagree: %s\n", err.c_str());
+    CHECK_EQ(chk, RAD_OK);
+    CHECK(err.empty());
+    /* The published dtype rule at the buffers themselves, since the check above compares each pair
+     * and so passes on a deployment where both halves moved together: a `_scale` is read as
+     * `lora_expand`'s `const float*` scale operand and is F32; `ws_gs`, `wa_1mgs` and `dk1` are a
+     * `mul`'s `b` operand and `mul` takes one dtype for all three, so they are BF16 however the
+     * checkpoint stores them. */
+    for (const char* n : { "loop.entry_scale", "loop.gamma_scale", "loop.core_scale",
+                           "loop.coda_scale" })
+        CHECK_EQ(rec_dtype(b, n), (int)RAD_F32);
+    for (const char* n : { "loop.ws_gs", "loop.wa_1mgs", "loop.dk1" })
+        CHECK_EQ(rec_dtype(b, n), (int)RAD_BF16);
+    /* And one extent spelled out: `loop.core_b` is one rank-16 row per core output row per extra
+     * pass -- Q = T - 1 passes, 361,600 rows -- which is the sum the site table works out to at the
+     * published widths (12 delta-net steps of 23,392 rows and 4 attention steps of 20,224). */
+    CHECK_EQ(rec_bytes(b, "loop.core_b"),
+             (int64_t)(la.num_passes - 1) * 361600 * la.lora_rank * 2);
+}
+
+/* The site table's sums, at the geometry the checkpoint was folded from. Every factor's extent is a
+ * function of these counts and of the sidecar's ranks, so they are the numbers the fold and this
+ * plugin have to arrive at separately and agree on; each line below is the arithmetic of the
+ * published widths, not a value copied from the declaration. */
+TEST(flashnext_a_looped_core_at_the_published_geometry_lays_out_the_checkpoint_s_site_table) {
+    MetaKV mk = q4_published();
+    const RadModelMeta& meta = *mk.meta();
+    RadBuilder b;
+    b.encs = { { "draft_head", u2_head() } };
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    RadLoopAdapter la = published_adapter(2);
+    ctx.loop_adapter = &la;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    ctx.loop_adapter = nullptr;
+    const int64_t q = la.num_passes - 1;         /* the extra passes: T - 1 */
+    const int64_t hc = 4 * 2560;                 /* hc_count 4 over a 2560-wide stream */
+
+    /* ΣN = 12 * 23,392 + 4 * 20,224 = 361,600: a delta-net step's rows are in_proj_a 48, in_proj_b
+     * 48, in_proj_qkv 10,240, in_proj_z 6,144, out_proj 2,560, mlp.gate 512, the shared expert's
+     * down 2,560, gate 640 and up 640; an attention step's are q_proj 12,288, k_proj 512, v_proj
+     * 512, o_proj 2,560 and the same four. `b` carries a rank-16 row per one of them per extra
+     * pass, and `core_scale` one F32 row per output row with no pass axis at all. */
+    CHECK_EQ(rec_bytes(b, "loop.core_b") / (q * la.lora_rank * 2), (int64_t)361600);
+    CHECK_EQ(rec_bytes(b, "loop.core_scale") / 4, (int64_t)361600);
+    /* The coda's eight layers are six delta-net (32, 33, 34, 36, 37, 38) and two attention (35,
+     * 39): 70 sites, ΣN = 6 * 23,392 + 2 * 20,224 = 180,800, and no pass axis, since the coda runs
+     * once whatever T is. */
+    CHECK_EQ(rec_bytes(b, "loop.coda_b") / (la.coda_lora_rank * 2), (int64_t)180800);
+    CHECK_EQ(rec_bytes(b, "loop.coda_scale") / 4, (int64_t)180800);
+    /* The `a` families are rank 3 and pitched: 140 core sites and 70 coda sites at rank 16, each at
+     * the widest K in its family -- 6,144, which is `linear_attn.out_proj`'s and `o_proj`'s K, the
+     * two K-split reads -- so a site narrower than that is padded, not packed tight. The unpadded
+     * sum of the same sites' K is 12 * 24,704 + 4 * 22,144 = 385,024, which the pitch carries only
+     * as an upper bound: the declared bytes are the pitched figure, 140 * 6,144 rows. */
+    CHECK_EQ(rec_bytes(b, "loop.core_a") / (la.lora_rank * 2), (int64_t)140 * 6144);
+    CHECK_EQ(rec_bytes(b, "loop.coda_a") / (la.coda_lora_rank * 2), (int64_t)70 * 6144);
+    /* The workspace entry's two factors at `entry_rank`, the mixer's two at `mixer_rank` over the
+     * sixteen core steps, and the per-pass conditioning, which exists once per EXTRA pass: at T = 2
+     * one row of the workspace pair and of the entry's scale, and core_len * Q rows of the mixer's
+     * delta and its scale. */
+    CHECK_EQ(rec_bytes(b, "loop.entry_a"), (int64_t)la.entry_rank * (2 * hc) * 2);
+    CHECK_EQ(rec_bytes(b, "loop.entry_b"), (int64_t)hc * la.entry_rank * 2);
+    CHECK_EQ(rec_bytes(b, "loop.mix_a"), (int64_t)16 * la.mixer_rank * hc * 2);
+    CHECK_EQ(rec_bytes(b, "loop.mix_b"), (int64_t)16 * hc * la.mixer_rank * 2);
+    CHECK_EQ(rec_bytes(b, "loop.entry_scale"), q * hc * 4);
+    CHECK_EQ(rec_bytes(b, "loop.ws_gs"), q * hc * 2);
+    CHECK_EQ(rec_bytes(b, "loop.wa_1mgs"), q * hc * 2);
+    CHECK_EQ(rec_bytes(b, "loop.gamma_scale"), (int64_t)16 * q * hc * 4);
+    CHECK_EQ(rec_bytes(b, "loop.dk1"), (int64_t)16 * q * hc * 2);
+    /* The slot table is the one declared buffer no tensor carries: the upload fills its extent with
+     * the constant its name names, so it has to be an I32 array. */
+    CHECK_EQ(rec_bytes(b, "loop.slot.0"), (int64_t)ctx.max_tok * 4);
+}
+
+/* What an adapter makes this plugin declare, pass by pass. One attention cache per pass after the
+ * first, since a pass never reads what the pass before it stored; the entry chain's, the mixers'
+ * and the core factors' pools only past the first pass, whose body does not run at T = 1; and the
+ * coda's factors plus the pass-index slot at every T including 1, because the coda's LoRAs run on
+ * pass 0 and are then the only thing an adapter changes at all (design §2.4). */
+TEST(flashnext_a_looped_core_declares_the_factor_pools_only_past_the_first_pass) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    const char* const only_past_one[] = {
+        "loop.entry_a", "loop.entry_b", "loop.entry_scale", "loop.ws_gs", "loop.wa_1mgs",
+        "loop.mix_a", "loop.mix_b", "loop.gamma_scale", "loop.dk1",
+        "loop.core_a", "loop.core_b", "loop.core_scale" };
+    size_t base = 0;
+    for (const int t : { 1, 2, 3 }) {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        RadLoopAdapter la = small_adapter(t);
+        ctx.loop_adapter = &la;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        ctx.loop_adapter = nullptr;
+        if (t == 1) { base = b.kv_groups.size(); CHECK(base >= 3); }
+        /* One extra cache a pass after the first, named for its pass -- the names, geometry and
+         * layer bindings are pinned by
+         * flashnext_a_looped_core_declares_one_attention_cache_per_pass_after_the_first; the count
+         * is here because the caches and the pools divide the same T. */
+        CHECK_EQ(b.kv_groups.size(), base + (size_t)(t - 1));
+        for (int p = 1; p < t; ++p) {
+            REQUIRE(base + (size_t)(p - 1) < b.kv_groups.size());
+            CHECK_EQ(b.kv_groups[base + (size_t)(p - 1)].name,
+                     std::string("kv_attn_p") + std::to_string(p));
+        }
+        for (const char* n : only_past_one) CHECK_EQ(rec_dtype(b, n) >= 0, t > 1);
+        CHECK_EQ(rec_dtype(b, "loop.coda_a"), (int)RAD_BF16);
+        CHECK_EQ(rec_dtype(b, "loop.coda_b"), (int)RAD_BF16);
+        CHECK_EQ(rec_dtype(b, "loop.coda_scale"), (int)RAD_F32);
+        const RecBuf* slot = find_b(b, "loop.slot.0");
+        REQUIRE(slot != nullptr);
+        CHECK_EQ((int)slot->d.dtype, (int)RAD_I32);
+        CHECK_EQ((int)slot->d.rank, 1);
+        CHECK_EQ(slot->d.shape[0], ctx.max_tok);
+        if (t > 1) {     /* the pass axis: Q rows of conditioning, and Q core_b slots */
+            CHECK_EQ(rec_bytes(b, "loop.core_b") / ((int64_t)(t - 1) * la.lora_rank * 2),
+                     rec_bytes(b, "loop.core_scale") / 4);
+            CHECK_EQ(rec_bytes(b, "loop.ws_gs"), (int64_t)(t - 1) * 4 * 2560 * 2);
+            CHECK_EQ(rec_bytes(b, "loop.dk1"), (int64_t)la.core_len * (t - 1) * 4 * 2560 * 2);
+        } else {         /* and none of it at all at T = 1, where nothing conditions on a pass */
+            CHECK_EQ(rec_bytes(b, "loop.dk1"), (int64_t)-1);
+            CHECK_EQ(rec_bytes(b, "loop.ws_gs"), (int64_t)-1);
+        }
+    }
+}
+
+/* The loop adds no lint finding of its own. The same eight layers are stepped twice, once with no
+ * adapter and once with one, and the two steps' findings are compared as the sorted set of
+ * `buffer@op` pairs: a name only the looped step reports is something the entry chain, a mixer or a
+ * factor read got wrong, and a name the trunk reports too is reported here rather than quietly
+ * excused -- the comparison is what the loop owns, and the counts are separate checks so a finding
+ * that replaced another cannot pass. Nothing is assumed about the trunk's set, which is measured in
+ * this case and is empty today; that is the state the looped set is held to, and CHECK_PASSES is what
+ * prints any finding verbatim when it is not.
+ *
+ * The drafter runs over the same looped graph -- a verify, the head's history pass over every
+ * verified row and one round -- because it is a second reader of a core that is now run T deep.
+ * T = 1 is the case that has to keep working: it is the depth the adapter is served at by default,
+ * and it runs the coda over a graph with no entry and no mixer in it at all. */
+TEST(flashnext_a_looped_core_lints_no_more_than_the_trunk_does) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+
+    /* The trunk: the same model, the same steps, `loop_adapter` null. */
+    std::vector<std::string> trunk, trunk_draft;
+    {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        const auto k = kit(b, { 1, 1 }, {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+        CHECK_PASSES(b, v);
+        trunk = lint_step(b, view(v));
+        const auto ver = kit(b, std::vector<int>(2, 4), {});
+        const auto his = history_pass(b, *ver);
+        const auto r2 = round_pass(b, 1, 2);
+        const auto w = run_passes(b, qwen4exp_fp8::step, { ver.get(), his.get(), r2.get() });
+        CHECK_PASSES(b, w);
+        trunk_draft = lint_step(b, view(w));
+    }
+    CHECK_EQ(trunk.size(), (size_t)0);
+    CHECK_EQ(trunk_draft.size(), (size_t)0);
+
+    for (const int t : { 1, 2, 3 }) {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        RadLoopAdapter la = small_adapter(t);
+        ctx.loop_adapter = &la;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        ctx.loop_adapter = nullptr;
+        char tag[64], tag2[64];
+        std::snprintf(tag, sizeof tag, "looped step, T = %d", t);
+        std::snprintf(tag2, sizeof tag2, "looped drafter, T = %d", t);
+        const auto k = kit(b, { 1, 1 }, {});
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+        CHECK_PASSES(b, v);
+        const std::vector<std::string> f = lint_step(b, view(v));
+        check_finding_keys(tag, f, trunk);
+        CHECK_EQ(f.size(), trunk.size());
+        const auto ver = kit(b, std::vector<int>(2, 4), {});
+        const auto his = history_pass(b, *ver);
+        const auto r2 = round_pass(b, 1, 2);
+        const auto w = run_passes(b, qwen4exp_fp8::step, { ver.get(), his.get(), r2.get() });
+        CHECK_PASSES(b, w);
+        const std::vector<std::string> g = lint_step(b, view(w));
+        check_finding_keys(tag2, g, trunk_draft);
+        CHECK_EQ(g.size(), trunk_draft.size());
+    }
+}
+
+/* A pass's page list is its own. The trunk's selection names pages of the trunk's cache, which an
+ * extra pass has never written to, so a pass that reads its own history has to select against its own
+ * block table again: one `qsa_select` per looped attention layer per extra pass, issued by
+ * `reselect`. It is also the launch a pass loses if it takes the deferred branch, whose side launches
+ * store the indexer's keys and tail -- one cache per (sequence, layer) that the trunk stored once for
+ * every reader after it -- so a pass that took it selected nothing and read the trunk's page ids.
+ * These counts are the evidence either way, per pass and not in total.
+ *
+ * Which layers select at all is the indexer's answer, not this case's. At or below the exactness
+ * bound `qsa_use` says kQsaUnread, the attention reads the page table itself and nothing selects
+ * anywhere; above it every full-attention layer of the step selects once. The trunk step is therefore
+ * run first and its own count is the law the passes are held to -- none extra where the trunk selected
+ * nothing, one per looped attention layer where it selected -- so both shapes are asserted by the same
+ * checks and neither one is vacuous. */
+TEST(flashnext_every_extra_pass_of_a_loop_core_selects_its_own_page_list) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    for (int shape = 0; shape < 2; ++shape) {
+        const char* which = shape ? "above the bound" : "within the bound";
+        /* The bound is `indexer_budget` + `indexer_compress_ratio` - 1, 2051 at the fixture's config.
+         * A decode row sits at context 40; a prompt row of 3000 puts the step's reach past the bound
+         * for every layer of the step, which is how the two shapes differ. */
+        auto make = [shape](const RadBuilder& b) {
+            return shape == 0 ? kit(b, { 1, 1 }, {}) : kit(b, { 1 }, { 1 }, 3000);
+        };
+        size_t trunk = 0;
+        {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() } };
+            RadBuildCtx ctx = q4_ctx(0, 1);
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+            const auto k = make(b);
+            const std::vector<int32_t*> at = distinct_tables(*k, b, k->b.n_seq);
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+            REQUIRE(steps_ok(v));
+            const size_t full = kv_group_by_name(b, "kv_attn");
+            REQUIRE(full != 0);
+            for (const RecIssue& is : v[0]->issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o || o->op != "qsa_select") continue;
+                ++trunk;
+                CHECK_EQ(cache_read(is, b, at).table, full);   /* every one against the trunk's table */
+            }
+            fprintf(stderr, "  qsa_select, trunk, %s: %zu\n", which, trunk);
+        }
+        for (const int t : { 1, 2, 3 }) {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() } };
+            RadBuildCtx ctx = q4_ctx(0, 1);
+            RadLoopAdapter la = small_adapter(t);
+            ctx.loop_adapter = &la;
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+            ctx.loop_adapter = nullptr;
+            const auto k = make(b);
+            const std::vector<int32_t*> at = distinct_tables(*k, b, k->b.n_seq);
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+            REQUIRE(steps_ok(v));
+            const size_t full = kv_group_by_name(b, "kv_attn");
+            REQUIRE(full != 0);
+            /* The looped attention layers, from what the trunk's cache is bound to inside the window
+             * -- the same answer the arch builds the per-pass groups from. */
+            size_t core_qsa = 0;
+            for (const auto& [l, g] : b.binds)
+                if (g == full && l >= la.core_start && l < la.core_end) ++core_qsa;
+            REQUIRE(core_qsa >= 1);
+            std::map<size_t, size_t> by_group;
+            size_t total = 0;
+            for (const RecIssue& is : v[0]->issues) {
+                const RecOp* o = b.op_of(is.op);
+                if (!o || o->op != "qsa_select") continue;
+                const CacheRead r = cache_read(is, b, at);
+                /* A selection carries the block table and nothing else to say which cache it built a
+                 * page list for; without one it says nothing at all. */
+                CHECK(r.table != 0);
+                ++by_group[r.table];
+                ++total;
+            }
+            fprintf(stderr, "  qsa_select, looped T = %d, %s: trunk %zu", t, which, by_group[full]);
+            size_t want = trunk;
+            for (int p = 1; p < t; ++p) {
+                const size_t g = kv_group_by_name(b, "kv_attn_p" + std::to_string(p));
+                REQUIRE(g != 0);
+                CHECK_EQ(by_group[g], trunk ? core_qsa : 0);
+                want += trunk ? core_qsa : 0;
+                fprintf(stderr, ", pass %d %zu", p, by_group[g]);
+            }
+            fprintf(stderr, ", total %zu\n", total);
+            CHECK_EQ(by_group[full], trunk);          /* the trunk part selects nothing of its own */
+            CHECK_EQ(total, want);
+            if (trunk) CHECK_EQ(by_group.size(), (size_t) t);   /* the trunk's, plus one a pass */
+        }
+    }
+}
+
+/* Which cache an attention reads is said twice in the issue: the KV group operand, and the block
+ * table carried beside it. They are one `kv_batch` lookup in the arch, so they cannot name different
+ * caches, and `distinct_tables` has given every group its own table so that this can be checked
+ * instead of assumed. What it pins is the pass isolation the loop is for: an extra pass reads its own
+ * group's table and the looped layers are the only ones that read it, while the trunk's table is read
+ * by the trunk's own attention, by the coda's, and by pass 0 -- the core's trunk pass, which writes
+ * that cache and no other. */
+TEST(flashnext_an_extra_pass_reads_its_own_pass_group_s_block_table) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    for (const int t : { 1, 2, 3 }) {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        RadLoopAdapter la = small_adapter(t);
+        ctx.loop_adapter = &la;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        ctx.loop_adapter = nullptr;
+        const auto k = kit(b, { 1, 1 }, {});
+        const std::vector<int32_t*> at = distinct_tables(*k, b, k->b.n_seq);
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+        REQUIRE(steps_ok(v));
+        const size_t full = kv_group_by_name(b, "kv_attn");
+        REQUIRE(full != 0);
+        std::map<size_t, std::set<int64_t>> readers;
+        int named = 0;
+        for (const RecIssue& is : v[0]->issues) {
+            const CacheRead r = cache_read(is, b, at);
+            /* An op that reads an attention cache by both names. A `qsa_select` carries the table
+             * alone, and the indexer's own groups carry neither. */
+            if (!r.kv || !r.table) continue;
+            ++named;
+            CHECK_EQ(r.kv, r.table);
+            readers[r.kv].insert(r.layer);
+        }
+        CHECK(named > 0);
+        /* Every attention cache in the graph, against the layers bound to it. The MTP head is bound to
+         * the trunk's cache at a layer past the model's last and reads it only in a draft pass, which
+         * is a different step; the readers here are the model's own layers. */
+        std::map<size_t, std::set<int64_t>> expect;
+        for (size_t g = 1; g <= b.kv_groups.size(); ++g) {
+            const std::string n = b.kv_groups[g - 1].name;
+            if (n != "kv_attn" && n.rfind("kv_attn_p", 0) != 0) continue;
+            for (const auto& [l, gg] : b.binds)
+                if (gg == (rad_kvgroup) g && l < meta.n_layers) expect[g].insert(l);
+        }
+        REQUIRE(expect.count(full) != 0);
+        /* No op read a cache this graph does not name as one. Checked before the loop below, which
+         * asks for every declared cache and so would fill in the ones a step never touched. */
+        for (const auto& [g, got] : readers) CHECK(expect.count(g) != 0);
+        for (const auto& [g, want] : expect) {
+            const std::string n = b.kv_groups[g - 1].name;
+            CHECK(!want.empty());
+            CHECK(readers[g] == want);
+            if (n.rfind("kv_attn_p", 0) != 0) continue;
+            for (int64_t l : readers[g]) CHECK(l >= la.core_start && l < la.core_end);
+        }
+        fprintf(stderr, "  T = %d: %s read by layers", t, "kv_attn");
+        for (int64_t l : readers[full]) fprintf(stderr, " %lld", (long long) l);
+        for (int p = 1; p < t; ++p) {
+            const size_t g = kv_group_by_name(b, "kv_attn_p" + std::to_string(p));
+            fprintf(stderr, ", kv_attn_p%d", p);
+            for (int64_t l : readers[g]) fprintf(stderr, " %lld", (long long) l);
+        }
+        fprintf(stderr, "\n");
+    }
+}
+
+/* A pass's cache is resident, and that is a correctness statement rather than a preference. The
+ * streaming plan takes the widest paged full group that is neither zero nor dense-read
+ * (`kv_stream_candidate`, core/kvstream/plan.cpp:28); a pass cache is byte for byte as wide as the
+ * trunk's, and a pass writes it through its own `kv_store` row with no `kv_store_streamed` beside it,
+ * so nothing exists that could fetch a block this pass's attention needs out of a host mirror and a
+ * carved pass cache would be read as though it were whole. The flag is deliberately not part of the
+ * graph hash, so no pinned graph would notice it being dropped; this case is what would. The fake
+ * records it in `RecKV::dense` (tests/arch_fakes.h, `rad_kv_group_dense_read`), set only on a full
+ * group. The flag's other user in this model is the indexer's own block-key table, dense because
+ * `qsa_score` reads every complete block each step (arch/common/rad_qsa.h:262), so the assertion is
+ * scoped to the attention caches, which is where the streaming choice is being decided. */
+TEST(flashnext_every_pass_cache_is_declared_dense_read) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    for (const int t : { 1, 2, 3 }) {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        RadLoopAdapter la = small_adapter(t);
+        ctx.loop_adapter = &la;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        ctx.loop_adapter = nullptr;
+        std::vector<std::string> pass_groups, dense_attn;
+        bool bkey = false;
+        for (const RecKV& k : b.kv_groups) {
+            const bool pass = k.name.rfind("kv_attn_p", 0) == 0;
+            if (pass) { pass_groups.push_back(k.name); CHECK(k.dense); }
+            if (k.name == "kv_attn") CHECK(!k.dense);   /* the trunk's stays the plan's candidate */
+            if (k.dense && k.name.rfind("kv_attn", 0) == 0) dense_attn.push_back(k.name);
+            if (k.name == "kv_qsa_bkey") bkey = k.dense;
+        }
+        CHECK_EQ(pass_groups.size(), (size_t) (t - 1));
+        CHECK(dense_attn == pass_groups);   /* among the attention caches, only a pass cache is dense */
+        CHECK(bkey);                        /* the indexer's table is dense for its own reason */
+    }
+    /* The cost figure is quoted per pass cache per token, so the count is what moves it: two passes
+     * over the published 40-layer model declares exactly one dense-read attention cache, and it is the
+     * one pass group. */
+    MetaKV pub = q4_published();
+    const RadModelMeta& pmeta = *pub.meta();
+    RadBuilder b;
+    b.encs = { { "draft_head", u2_head() } };
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    RadLoopAdapter la = published_adapter(2);
+    ctx.loop_adapter = &la;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &pmeta, &ctx), RAD_OK);
+    ctx.loop_adapter = nullptr;
+    size_t n_dense = 0;
+    for (const RecKV& k : b.kv_groups) {
+        if (!k.dense || k.name.rfind("kv_attn", 0) != 0) continue;
+        ++n_dense;
+        CHECK_EQ(k.name, std::string("kv_attn_p1"));
+    }
+    CHECK_EQ(n_dense, (size_t) (la.num_passes - 1));
+}
+
+/* An adapter attached is a different deployment, so its graph cannot hash to the plain one; and the
+ * same view declared twice is the same deployment, so it hashes the same twice. The plain graph's
+ * value is pinned by name in the two hash tables at the end of this file, which this case leaves
+ * exactly as it is: what it pins here is that attaching a view moves the fingerprint at every T --
+ * including T = 1, which adds only the coda's pools and the slot table -- and that nothing in the
+ * looped declare depends on a counter, an address or an unordered map's order. */
+TEST(flashnext_an_adapter_attached_moves_the_graph_fingerprint_and_declares_it_twice_alike) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    RadBuilder plain;
+    plain.encs = { { "draft_head", u2_head() } };
+    RadBuildCtx c0 = q4_ctx(0, 1);
+    REQUIRE_EQ(qwen4exp_fp8::declare(&plain, &meta, &c0), RAD_OK);
+    const uint64_t h_plain = graph_hash(plain);
+    uint64_t h[3] = {};
+    for (const int t : { 1, 2, 3 }) {
+        for (int twice = 0; twice < 2; ++twice) {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2_head() } };
+            RadBuildCtx ctx = q4_ctx(0, 1);
+            RadLoopAdapter la = small_adapter(t);
+            ctx.loop_adapter = &la;
+            REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+            ctx.loop_adapter = nullptr;
+            const uint64_t g = graph_hash(b);
+            CHECK(g != h_plain);
+            if (twice == 0) h[t - 1] = g; else CHECK_EQ(g, h[t - 1]);
+        }
+    }
+    CHECK(h[0] != h[1]);                          /* T = 1 and T = 2 are different graphs */
+    CHECK(h[1] != h[2]);
+    CHECK(h[0] != h[2]);
 }
 
 /* The rope table has a row for every position a step can name: a verify and the draft rounds run

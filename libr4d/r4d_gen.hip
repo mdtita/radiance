@@ -135,6 +135,25 @@ __global__ __launch_bounds__(kT) void table_add_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------- row_rms
+// s[r] = sqrt(sum_n x[r, n]^2 / n + eps): the root-mean-square a normalising op would have divided
+// the row by, kept as a value of its own. One workgroup a row, the sum of squares in f32.
+__global__ __launch_bounds__(kT) void row_rms_kernel(
+    const uint16_t* __restrict__ x, float* __restrict__ s, int n, float eps, int x_ld) {
+    __shared__ float sh[kT / 32];
+    const int r = blockIdx.x;
+    const uint16_t* xr = x + (size_t)r * x_ld;
+    float acc = 0.0f;
+    for (int i = threadIdx.x * 8; i < n; i += kT * 8) {
+        float f[8];
+        ld8(xr + i, f);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc += f[j] * f[j];
+    }
+    const float total = block_sum(acc, sh);      // every thread reaches it
+    if (threadIdx.x == 0) s[r] = sqrtf(total / (float)n + eps);
+}
+
 // ---------------------------------------------------------------------------- mix_rows
 // y[r, c] = sum_i w[i] x[r k + i, c], f32 in ascending i, rounded once: one workgroup a row.
 __global__ __launch_bounds__(kT) void mix_rows_kernel(
@@ -892,7 +911,11 @@ template <int KS, int VW>
 __global__ __launch_bounds__(kT) void im2col_nhwc_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y, int Hv, int Wv, int cin, int Wo,
     int k_rt, int stride, int up, int pt, int pl, int64_t x_ld, int64_t y_ld, int vec) {
+#ifdef R4D_EMU_HOST   /* tests/r4d_emu: the launch's dynamic LDS (no extern __shared__ on the host) */
+    uint16_t* const ic_lds = (uint16_t*)emu_dyn_lds();
+#else
     extern __shared__ uint16_t ic_lds[];
+#endif
     const int k = KS ? KS : k_rt, kk = k * k;
     const int ox0 = blockIdx.x * IC_TW, oy = blockIdx.y, c0 = blockIdx.z * IC_CC;
     const int cc = min(IC_CC, cin - c0), nq = min(IC_TW, Wo - ox0);
@@ -1134,6 +1157,23 @@ extern "C" int r4d_rad_table_add(const RadArgs* a, RadStream s) {
     hipLaunchKernelGGL(table_add_kernel, dim3((unsigned)(ry * L)), dim3(kT), 0, (hipStream_t)s,
                        (const uint16_t*)x->data, (const uint16_t*)t->data, (uint16_t*)y->data,
                        (int)n, (int)L, (int)xl, (int)yl);
+    return st_of(hipGetLastError());
+}
+
+extern "C" int r4d_rad_row_rms(const RadArgs* a, RadStream s) {
+    const RadTensor *x = r4d_opt(a, 0), *sv = r4d_opt(a, 1);
+    if (!x || !sv) return R4D_NO(RAD_E_INVAL);
+    if (!is_bf16(x) || sv->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
+    const long long n = r4d_geti_or(a, "n", 0);
+    long long rx = 0, xl = 0;
+    if (!rows8(x, n, &rx, &xl) || !r4d_contig(sv) || ((uintptr_t)sv->data & 3))
+        return R4D_NO(RAD_E_STRIDE);
+    /* The rows are `s`'s extent: M is declared as a range, so the operands carry the real count. */
+    const long long rows = r4d_numel(sv);
+    if (rows <= 0 || rx < rows) return R4D_NO(RAD_E_SHAPE);
+    const float eps = (float)r4d_getf(a, "eps", 0.0);
+    hipLaunchKernelGGL(row_rms_kernel, dim3((unsigned)rows), dim3(kT), 0, (hipStream_t)s,
+                       (const uint16_t*)x->data, (float*)sv->data, (int)n, eps, (int)xl);
     return st_of(hipGetLastError());
 }
 

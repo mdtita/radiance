@@ -183,6 +183,7 @@ int ref_attn_paged_rel     (const RadArgs*, RadStream);
 int ref_attn_dense         (const RadArgs*, RadStream);
 int ref_attn_cross         (const RadArgs*, RadStream);
 int ref_table_add          (const RadArgs*, RadStream);
+int ref_row_rms            (const RadArgs*, RadStream);
 int ref_mix_rows           (const RadArgs*, RadStream);
 int ref_chan_stats         (const RadArgs*, RadStream);
 /* Unlimited-OCR's SAM tower: windowed attention with decomposed relative position
@@ -516,6 +517,7 @@ REF_SHAPE_FN(ref_attn_paged_rel);
 REF_SHAPE_FN(ref_attn_dense);
 REF_SHAPE_FN(ref_attn_cross);
 REF_SHAPE_FN(ref_table_add);
+REF_SHAPE_FN(ref_row_rms);
 REF_SHAPE_FN(ref_mix_rows);
 REF_SHAPE_FN(ref_chan_stats);
 REF_SHAPE_FN(ref_sam_attn);

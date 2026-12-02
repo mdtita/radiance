@@ -191,6 +191,13 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                  const std::map<std::string, AdModule>& mods, AdapterInfo* info,
                  std::vector<PackedSite>* packed, std::string* err, bool compact = false);
 
+/* One row of a LoRA A factor pre-rotated into the trunk's fwht128 basis: `columns` columns of
+ * `factor` from element `offset`, written as BF16 to `dst`, as the fwht128_input sites pack them.
+ * For the unnormalised H, <H(A)/128, H(x)> = <A, x>, so a shrink over H(x) reads this A and needs
+ * no derotation. Exposed for the loop adapter, whose own packer pre-rotates its factors the same
+ * way (core/loop/); `columns` is a multiple of 128 and `dst` holds `columns` elements. */
+void pack_fwht128_row(uint16_t* dst, const StTensor& factor, int64_t offset, int64_t columns);
+
 /* Capture every resolved original reader once, at the end of declaration. A missing reader on
  * a TP rank imposes no requirement; an existing reader without adapter wiring does. */
 std::map<std::string, std::string> generator_placement_issues(

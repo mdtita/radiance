@@ -6,9 +6,12 @@
 #include "loop_adapter.h"
 
 #include "../format/safetensors.h"
+#include "../lora/lora.h"
+#include "rad_plugin.h"
 #include "util/json.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -920,6 +923,671 @@ const float* Adapter::data(const std::string& name) const {
     const LoopTensor* t = find(name);
     if (!t || bytes_.empty()) return nullptr;
     return (const float*)(bytes_.data() + t->offset);
+}
+
+/* ==================================================================== the factor table (Stage 3)
+ *
+ * design §2.2 to §2.5, folded into the buffers `qwen4exp_fp8` declares. Two arithmetic rules run
+ * through all of it, and both are about where a gain lives rather than what it is worth:
+ *
+ *   - The gains fold into the factor that *consumes* the normalised vector, never into the norm,
+ *     because the plugin runs the weightless `rmsnorm_p` (core/gdn/ops_gdn.cpp) and would otherwise
+ *     have to carry two more vectors per step. `entry_a` takes `(1 + norm_s.weight)` down its first
+ *     `hc_dim` columns and `(1 + norm_a.weight)` down its second, and the entry's blend carries
+ *     `gs_eff * (1 + norm_s)` and `(1 - gs_eff) * (1 + norm_a)` instead of the bare gates. That is
+ *     exact, not approximated: `delta = cat @ entry_a.T` with `cat` the concatenation of the two
+ *     normalised streams, so scaling a stream is the same number as scaling the matching columns of
+ *     `a`. The mixer's `mix_a` takes its own norm the same way, which lets the plugin compute
+ *     `rmsnorm_p(m_prev)` once per pass and share it across all `core_len` steps.
+ *
+ *   - A LoRA gate goes into B and the module scale stays `alpha / rank` in its own operand.
+ *     `y += (x A^T) (gate . B^T)` gates the rank bottleneck, which is the same product as gating the
+ *     output; `32 / 16` is `2.0`, exact in binary, so leaving it out of `b_eff` rounds no worse than
+ *     folding `gate * scale` would and keeps one `scale` shared by every pass. `a` is never scaled
+ *     and never gated: a gate on the input side would gate the input.
+ *
+ * What gets rotated is decided by *target name*, because the name is what decides the basis of the
+ * activation it reads. Every target in the list below except `mlp.gate` is a trunk projection whose
+ * operand the trunk keeps as row-major H128 int8 codes (`Site::fwht128_input`, core/lora/lora.cpp
+ * :327-350) and `lora_shrink` reads those codes straight against `a`, so `a` has to be pre-rotated
+ * into that basis (core/lora/lora.cpp:1046-1071: for the unnormalised H, `<H(A)/128, H(x)> = <A,x>`).
+ * `mlp.gate` is the exception: its operand is the BF16 post-norm row -- design §2.5's "THE ROUTER'S
+ * WEIGHT IS BF16", where a narrower or differently based activation is an 8.1e-03 error large enough
+ * to flip an expert selection -- so its `a` is stored as it is and only rounded to BF16. Shape
+ * cannot decide this: `mlp.gate.lora_a` is `[16, 2560]`, the same extent as `self_attn.q_proj`,
+ * which is rotated.
+ *
+ * And the layout is decided by the operand, not by the weights. The `a` families are rank 3 and
+ * pitched -- `[sites][rank][pitch]`, `pitch` the widest K in the family -- because a K-split site is
+ * read as `[rank, k_len]` at row pitch `K_site` with a column offset, `RadOperand::cols` narrows the
+ * last dimension while keeping the declared width as the pitch (abi/rad_runtime.h:895-896, applied
+ * by core/runtime/issue.cpp:34-40), and factor operands go through `pool3`, where anything but rank
+ * 3 is read dense (libr4d/r4d_lora_bf16.hip:749-753, used for `lora_a` at :854). The `b` and
+ * `_scale` families carry no such operand and are not padded: their offsets stay the running sums of
+ * `N * rank`, which is why the two families in one site list have two different strides.
+ */
+namespace {
+
+/* The site order, and nothing else decides it. Both sides of the contract -- this fold and the
+ * architecture plugin's declarations -- produce the same list from this list and the catalogue:
+ * core steps 0..core_len-1 in order, then coda groups 0..n_coda-1, and inside each these targets in
+ * this order, keeping a site only when the catalogue carries its `lora_a`. A step of the other
+ * attention family simply contributes nothing for the targets it does not train, which is why the
+ * published checkpoint has nine sites on a gated-delta-net step and eight on a sparse-attention one.
+ * The order is load-bearing for both families: `core_a` stacks its sites at a common pitch in this
+ * order and `core_b` runs them off inside each pass block in it, so a different order is the same
+ * bytes in the wrong place. */
+constexpr const char* kSiteOrder[] = {
+    "linear_attn.in_proj_a",       "linear_attn.in_proj_b",   "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",       "linear_attn.out_proj",    "self_attn.q_proj",
+    "self_attn.k_proj",            "self_attn.v_proj",        "self_attn.o_proj",
+    "mlp.gate",                    "mlp.shared_expert.down_proj",
+    "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
+};
+
+/* `kLoraTransformWidth` in core/lora/lora.cpp: the rotated basis folds 128 columns at a time, and
+ * `pack_fwht128_row` reads a whole block before it writes, so a row whose columns are not a
+ * multiple of it would read past the factor. */
+constexpr int64_t kRotateWidth = 128;
+
+bool rotates_lora_a(const std::string& target) { return target != "mlp.gate"; }
+
+/* Every pack refusal takes this shape, so a message always names a tensor and the one thing about
+ * it that made the fold refuse. */
+int pack_fail(std::string* err, int code, const std::string& tensor, const std::string& why) {
+    return fail(err, code, "loop pack: " + tensor + ": " + why);
+}
+
+/* `_clamp_slot(idx, n_slots, max_slot)`, whose one reading is design §2.4's: cap the slot at the
+ * extent, and at `max_slot` when the sidecar names a `t_max` at or above 2. `LoopConfig::max_slot()`
+ * is the only reader of `t_max` and answers -1 for uncapped, which is `null` in the sidecar (Q-3). */
+int clamp_slot(int64_t idx, int64_t n_slots, int max_slot) {
+    int64_t cap = n_slots - 1;
+    if (max_slot >= 0 && max_slot < cap) cap = max_slot;
+    if (cap < 0) cap = 0;
+    return (int) (idx < cap ? idx : cap);
+}
+
+int64_t numel_of(const std::vector<int64_t>& dims) {
+    int64_t n = 1;
+    for (int64_t d : dims) n *= d;
+    return dims.empty() ? 0 : n;
+}
+
+int item_size_of(int dtype) { return dtype == RAD_BF16 ? 2 : dtype == RAD_F32 ? 4 : 0; }
+
+/* A factor's buffer, sized from its own extents. */
+Adapter::PackedFactor new_factor(const std::string& name, int dtype, std::vector<int64_t> dims) {
+    Adapter::PackedFactor f;
+    f.name = name;
+    f.dtype = dtype;
+    f.dims = std::move(dims);
+    f.bytes.assign((size_t) (numel_of(f.dims) * item_size_of(dtype)), 0);
+    return f;
+}
+
+/* One LoRA'd target of one group, read out of the catalogue and typed. `pd` and `rd` are null on the
+ * coda, which carries no per-pass conditioning at all (design §2.7: "NO pass_delta / rem_delta"), so
+ * its gate is the constant 1 and its `b` is stored as it is. */
+struct PackSite {
+    std::string target, a_name, b_name, pd_name, rd_name;
+    const float* a = nullptr;
+    const float* b = nullptr;
+    const float* pd = nullptr;
+    const float* rd = nullptr;
+    int64_t r = 0, K = 0, N = 0;
+};
+
+}  /* namespace */
+
+int Adapter::pack(std::vector<PackedFactor>* out, std::string* err) const {
+    if (!out) return fail(err, RAD_E_INVAL, "loop pack: no output vector");
+    out->clear();
+    /* A fold that refuses partway must not leave its partial table where the caller can pick it up.
+     * The uploader trusts the return code, but a half-folded table -- an entry family with no core
+     * behind it, or a `core_b` with two of its three pass slots -- is the same silently-wrong weights
+     * both reference loaders refuse, and a vector that looks populated is the one thing a caller is
+     * tempted to trust. So the output is emptied on every path that does not end in success. */
+    struct Rollback {
+        std::vector<PackedFactor>* v;
+        bool ok = false;
+        ~Rollback() { if (!ok) v->clear(); }
+    } rollback{ out, false };
+    if (bytes_.empty())
+        return fail(err, RAD_E_STATE, "loop pack: the adapter holds no data bytes to fold");
+
+    const LoopConfig& c = cfg_;
+    const int T = c.num_passes;
+    const int Q = T > 1 ? T - 1 : 0;
+    const int core_len = c.core_len();
+    const int64_t hc = kHcDim, two_hc = kTwoHc;
+    const int64_t entry_r = c.entry_rank, mix_r = c.mixer_rank;
+    const int64_t cond = c.max_passes - 1;   /* the [7, ...] every conditioning tensor carries */
+
+    if (T < 1)
+        return fail(err, RAD_E_SHAPE, fmt("loop pack: num_passes %d serves no pass at all", T));
+    if (core_len < 1)
+        return fail(err, RAD_E_SHAPE, fmt("loop pack: core_start %d and core_end %d leave no core",
+                                          c.core_start, c.core_end));
+    if (Q > 0 && cond < 1)
+        return fail(err, RAD_E_SHAPE,
+                    fmt("loop pack: max_passes %d leaves no conditioning slot for %d extra passes",
+                        c.max_passes, Q));
+
+    /* The slot rule, computed once (design §2.4, `_pad_slots` in the reference's T=15 looped
+     * forward): extra pass p takes its own delta from slot p-1 and the remaining-pass delta from
+     * slot T-1-p, so the padding is spread from both ends -- at T=4 the three extra passes read
+     * (0,2), (1,1) and (2,0). Pass 0 is base-only and has no slot, which is why there are Q of
+     * these and not T. */
+    std::vector<int> p_slot(Q), rem_slot(Q);
+    int deepest = 0;
+    for (int p = 1; p <= Q; ++p) {
+        p_slot[p - 1] = clamp_slot(p - 1, cond, c.max_slot());
+        rem_slot[p - 1] = clamp_slot(T - 1 - p, cond, c.max_slot());
+        deepest = std::max({deepest, p_slot[p - 1], rem_slot[p - 1]});
+    }
+
+    int rc = RAD_OK;
+
+    /* A tensor the fold reads. Absent, or not four bytes an element, is refused here by name: the
+     * loader screens both, so either message means a catalogue assembled somewhere else. */
+    auto need = [&](const std::string& name, const std::string& why,
+                    const LoopTensor** got) -> const float* {
+        const LoopTensor* t = find(name);
+        if (!t) {
+            rc = pack_fail(err, RAD_E_FORMAT, name, "the catalogue carries no such tensor, and " + why);
+            return nullptr;
+        }
+        if (t->shape.empty() || t->bytes != (uint64_t) t->numel() * 4ull) {
+            rc = pack_fail(err, RAD_E_DTYPE, name,
+                           fmt("is %llu bytes over %lld elements, so it is not F32; the fold reads a "
+                               "four-byte source", (unsigned long long) t->bytes, (long long) t->numel()));
+            return nullptr;
+        }
+        if (got) *got = t;
+        return (const float*) (bytes_.data() + t->offset);
+    };
+
+    auto shape_is = [&](const LoopTensor* t, const std::vector<int64_t>& want) -> bool {
+        if (t->shape == want) return true;
+        rc = pack_fail(err, RAD_E_SHAPE, t->name,
+                       fmt("is %s; the fold reads %s", shape_str(t->shape).c_str(),
+                           shape_str(want).c_str()));
+        return false;
+    };
+
+    /* A conditioning tensor must reach the slot the rule points at. The clamp caps at the extent, so
+     * a tensor narrower than the extent is a fold reading past its end, and the cap is a bound on
+     * t_max rather than a licence. */
+    auto slots_fit = [&](const LoopTensor* t) -> bool {
+        if (!t->shape.empty() && t->shape[0] > deepest) return true;
+        rc = pack_fail(err, RAD_E_SHAPE, t->name,
+                       fmt("has %lld conditioning slot(s) and the slot rule for --loop-passes %d reads "
+                           "slot %d; it has to carry at least %d",
+                           (long long) (t->shape.empty() ? 0 : t->shape[0]), T, deepest, deepest + 1));
+        return false;
+    };
+
+    const std::string w_entry = "workspace_entry.";
+    const float* norm_s = nullptr;   /* workspace_entry.norm_s.weight, and per step its mixer norm */
+    const float* norm_a = nullptr;
+
+    /* ------------------------------------------------------- the workspace entry (§2.2)
+     * `gs_eff` is the only tanh in the fold. Everything else -- `g_mix`, `gamma`, `dkappa`, the LoRA
+     * gates -- is a plain sum, and one extra tanh on `g_mix` is a 0.23 relative error on the entry,
+     * so the two lines below are deliberately different.
+     *
+     * The two blend factors are BF16 and the mix gate is F32, which is not a style choice: the arch
+     * issues `ws_gs` and `wa_1mgs` as the `b` operand of a `mul` over BF16 activations, and a `mul`
+     * row takes one dtype for all three operands (libr4d/r4d_model_bf16.hip:2423), so an F32 `b`
+     * beside a BF16 `a` is declined by the selector. `entry_scale` is F32 because it is the `scale`
+     * operand of `lora_expand`, which is read as float (libr4d/r4d_lora_bf16.hip:900). Both are
+     * computed in float here and rounded once, last, by the same helper as everything else. */
+    if (Q > 0) {
+        const LoopTensor *ea_t = nullptr;
+        const float* ea = need(w_entry + "entry_a", "the entry fold needs it", &ea_t);
+        if (!ea) return rc;
+        if (!shape_is(ea_t, {entry_r, two_hc})) return rc;
+        const float* eb = need(w_entry + "entry_b", "the entry fold needs it", nullptr);
+        if (!eb) return rc;
+        const LoopTensor* eb_t = find(w_entry + "entry_b");
+        if (!shape_is(eb_t, {hc, entry_r})) return rc;
+        const float* gs_base = need(w_entry + "g_state_base", "the state gate is read with it", nullptr);
+        if (!gs_base) return rc;
+        const float* gs_pass = need(w_entry + "g_state_pass", "the state gate is read with it", nullptr);
+        if (!gs_pass) return rc;
+        const float* gs_rem = need(w_entry + "g_state_rem", "the state gate is read with it", nullptr);
+        if (!gs_rem) return rc;
+        const float* gm_base = need(w_entry + "g_mix_base", "the mix gate is read with it", nullptr);
+        if (!gm_base) return rc;
+        const float* gm_pass = need(w_entry + "g_mix_pass", "the mix gate is read with it", nullptr);
+        if (!gm_pass) return rc;
+        const float* gm_rem = need(w_entry + "g_mix_rem", "the mix gate is read with it", nullptr);
+        if (!gm_rem) return rc;
+        norm_s = need(w_entry + "norm_s.weight", "the entry's two streams are normalised by them", nullptr);
+        if (!norm_s) return rc;
+        norm_a = need(w_entry + "norm_a.weight", "the entry's two streams are normalised by them", nullptr);
+        if (!norm_a) return rc;
+        for (const char* n : {"g_state_pass", "g_state_rem", "g_mix_pass", "g_mix_rem"}) {
+            const LoopTensor* t = find(w_entry + n);
+            if (!slots_fit(t) || !shape_is(t, {cond, hc})) return rc;
+        }
+
+        /* `delta = cat @ entry_a.T`, with `cat` the two normalised streams concatenated: `(1 + w)` on
+         * a stream is the same product as `(1 + w)` on the matching columns of `a`. */
+        std::vector<uint16_t> a((size_t) entry_r * (size_t) two_hc);
+        for (int64_t row = 0; row < entry_r; ++row) {
+            for (int64_t j = 0; j < hc; ++j)
+                a[(size_t)(row * two_hc + j)] = rad_f32_to_bf16(ea[row * two_hc + j] * (1.0f + norm_s[j]));
+            for (int64_t j = 0; j < hc; ++j)
+                a[(size_t)(row * two_hc + hc + j)] =
+                    rad_f32_to_bf16(ea[row * two_hc + hc + j] * (1.0f + norm_a[j]));
+        }
+        PackedFactor fa = new_factor("loop.entry_a", RAD_BF16, {entry_r, two_hc});
+        std::memcpy(fa.bytes.data(), a.data(), fa.bytes.size());
+        out->push_back(std::move(fa));
+
+        std::vector<uint16_t> b((size_t) hc * (size_t) entry_r);
+        for (int64_t i = 0; i < hc * entry_r; ++i) b[(size_t) i] = rad_f32_to_bf16(eb[i]);
+        PackedFactor fb = new_factor("loop.entry_b", RAD_BF16, {hc, entry_r});
+        std::memcpy(fb.bytes.data(), b.data(), fb.bytes.size());
+        out->push_back(std::move(fb));
+
+        std::vector<float> es((size_t) Q * (size_t) hc);
+        std::vector<uint16_t> ws(es.size()), wm(es.size());   /* BF16: they are a `mul`'s `b` */
+        for (int q = 0; q < Q; ++q) {
+            const float* gp = gs_pass + (int64_t) p_slot[q] * hc;
+            const float* gr = gs_rem + (int64_t) rem_slot[q] * hc;
+            const float* up = gm_pass + (int64_t) p_slot[q] * hc;
+            const float* ur = gm_rem + (int64_t) rem_slot[q] * hc;
+            for (int64_t ch = 0; ch < hc; ++ch) {
+                const float gs = std::tanh(gs_base[ch] + gp[ch] + gr[ch]);
+                es[(size_t)(q * hc + ch)] = gm_base[ch] + up[ch] + ur[ch];
+                ws[(size_t)(q * hc + ch)] = rad_f32_to_bf16(gs * (1.0f + norm_s[ch]));
+                wm[(size_t)(q * hc + ch)] = rad_f32_to_bf16((1.0f - gs) * (1.0f + norm_a[ch]));
+            }
+        }
+        PackedFactor f1 = new_factor("loop.entry_scale", RAD_F32, {(int64_t) Q, hc});
+        std::memcpy(f1.bytes.data(), es.data(), f1.bytes.size());
+        out->push_back(std::move(f1));
+        PackedFactor f2 = new_factor("loop.ws_gs", RAD_BF16, {(int64_t) Q, hc});
+        std::memcpy(f2.bytes.data(), ws.data(), f2.bytes.size());
+        out->push_back(std::move(f2));
+        PackedFactor f3 = new_factor("loop.wa_1mgs", RAD_BF16, {(int64_t) Q, hc});
+        std::memcpy(f3.bytes.data(), wm.data(), f3.bytes.size());
+        out->push_back(std::move(f3));
+    }
+
+    /* ------------------------------------------------- the cross-pass mixers (§2.3)
+     * One norm per core step, and the same `(1 + w)`-into-the-columns fold as the entry, so the
+     * plugin runs `rmsnorm_p(m_prev)` once per pass for all 16 steps. `dk1` carries `1 + dkappa_eff`
+     * because the hyper-connection reads it as a multiplier on the residual and a `+1` at issue is a
+     * pass over 16 x Q x 10240 floats. The two gates differ in dtype on purpose and it is the arch,
+     * not taste: `dk1` is a `mul`'s `b` operand beside BF16 activations and a `mul` row takes one
+     * dtype for all three operands (libr4d/r4d_model_bf16.hip:2423), so it is BF16; `gamma_eff` rides
+     * `lora_expand`'s `scale`, which that row reads as float (libr4d/r4d_lora_bf16.hip:900), so it
+     * stays F32 and a gate keeps its full precision. */
+    if (Q > 0) {
+        std::vector<uint16_t> ma((size_t) core_len * (size_t) mix_r * (size_t) hc);
+        std::vector<uint16_t> mb((size_t) core_len * (size_t) hc * (size_t) mix_r);
+        std::vector<float> gm((size_t) core_len * (size_t) Q * (size_t) hc);
+        std::vector<uint16_t> dk(gm.size());              /* BF16, for the reason above */
+        for (int i = 0; i < core_len; ++i) {
+            const std::string p = "core_steps." + std::to_string(i) + ".mixer.";
+            const LoopTensor *ma_t = nullptr, *mb_t = nullptr;
+            const float* mix_a = need(p + "mix_a", "the cross-pass mixer fold needs it", &ma_t);
+            if (!mix_a) return rc;
+            if (!shape_is(ma_t, {mix_r, hc})) return rc;
+            const float* mix_b = need(p + "mix_b", "the cross-pass mixer fold needs it", &mb_t);
+            if (!mix_b) return rc;
+            if (!shape_is(mb_t, {hc, mix_r})) return rc;
+            const float* nw = need(p + "norm.weight", "the mixer normalises its input with it", nullptr);
+            if (!nw) return rc;
+            const float* dk0 = need(p + "delta_kappa", "the residual gate fold needs it", nullptr);
+            if (!dk0) return rc;
+            const float* dkp = need(p + "dkappa_pass", "the residual gate fold needs it", nullptr);
+            if (!dkp) return rc;
+            const float* dkr = need(p + "dkappa_rem", "the residual gate fold needs it", nullptr);
+            if (!dkr) return rc;
+            const float* g0 = need(p + "gamma", "the output gate fold needs it", nullptr);
+            if (!g0) return rc;
+            const float* gp = need(p + "gamma_pass", "the output gate fold needs it", nullptr);
+            if (!gp) return rc;
+            const float* gr = need(p + "gamma_rem", "the output gate fold needs it", nullptr);
+            if (!gr) return rc;
+            /* The naming trap: the gate deltas are `dkappa_pass`/`dkappa_rem` next to a base named
+             * `delta_kappa`, and both reference implementations skip the whole fold when one of the
+             * three is missing. Reading `delta_kappa_pass` is the mistake; it is not in the file. */
+            for (const char* n : {"dkappa_pass", "dkappa_rem", "gamma_pass", "gamma_rem"}) {
+                const LoopTensor* t = find(p + n);
+                if (!slots_fit(t) || !shape_is(t, {cond, hc})) return rc;
+            }
+
+            for (int64_t row = 0; row < mix_r; ++row)
+                for (int64_t j = 0; j < hc; ++j)
+                    ma[(size_t)(i * mix_r * hc + row * hc + j)] =
+                        rad_f32_to_bf16(mix_a[row * hc + j] * (1.0f + nw[j]));
+            for (int64_t j = 0; j < hc * mix_r; ++j)
+                mb[(size_t)(i * hc * mix_r + j)] = rad_f32_to_bf16(mix_b[j]);
+            for (int q = 0; q < Q; ++q) {
+                const float* bpp = dkp + (int64_t) p_slot[q] * hc;
+                const float* brr = dkr + (int64_t) rem_slot[q] * hc;
+                const float* gpp = gp + (int64_t) p_slot[q] * hc;
+                const float* grr = gr + (int64_t) rem_slot[q] * hc;
+                for (int64_t ch = 0; ch < hc; ++ch) {
+                    const int64_t at = (int64_t) i * Q * hc + (int64_t) q * hc + ch;
+                    gm[at] = g0[ch] + gpp[ch] + grr[ch];
+                    dk[at] = rad_f32_to_bf16(1.0f + dk0[ch] + bpp[ch] + brr[ch]);
+                }
+            }
+        }
+        PackedFactor f1 = new_factor("loop.mix_a", RAD_BF16, {(int64_t) core_len, mix_r, hc});
+        std::memcpy(f1.bytes.data(), ma.data(), f1.bytes.size());
+        out->push_back(std::move(f1));
+        PackedFactor f2 = new_factor("loop.mix_b", RAD_BF16, {(int64_t) core_len, hc, mix_r});
+        std::memcpy(f2.bytes.data(), mb.data(), f2.bytes.size());
+        out->push_back(std::move(f2));
+        PackedFactor f3 = new_factor("loop.gamma_scale", RAD_F32, {(int64_t) core_len, (int64_t) Q, hc});
+        std::memcpy(f3.bytes.data(), gm.data(), f3.bytes.size());
+        out->push_back(std::move(f3));
+        PackedFactor f4 = new_factor("loop.dk1", RAD_BF16, {(int64_t) core_len, (int64_t) Q, hc});
+        std::memcpy(f4.bytes.data(), dk.data(), f4.bytes.size());
+        out->push_back(std::move(f4));
+    }
+
+    /* -------------------------------------------------------------- the LoRA sites */
+    auto collect = [&](int idx, bool core, std::vector<PackSite>* sites) -> bool {
+        /* The core's leaves sit under `layer.`; the coda's sit straight off the group (§2.7). */
+        const std::string p = core ? "core_steps." + std::to_string(idx) + ".layer."
+                                   : "coda." + std::to_string(idx) + ".";
+        for (const char* t : kSiteOrder) {
+            PackSite s;
+            s.target = t;
+            s.a_name = p + s.target + ".lora_a";
+            s.b_name = p + s.target + ".lora_b";
+            const LoopTensor* a_t = find(s.a_name);
+            if (!a_t) continue;      /* this group does not train this target; no site, no bytes */
+            const LoopTensor* b_t = nullptr;
+            s.a = need(s.a_name, "the site walk found lora_a for it", &a_t);
+            if (!s.a) return false;
+            s.b = need(s.b_name, "a site with a lora_a is a whole LoRA and needs its lora_b", &b_t);
+            if (!s.b) return false;
+            if (a_t->shape.size() != 2 || b_t->shape.size() != 2) {
+                rc = pack_fail(err, RAD_E_SHAPE, s.a_name,
+                               fmt("is %s against a lora_b of %s; a LoRA pair is [rank, K] and [N, rank]",
+                                   shape_str(a_t->shape).c_str(), shape_str(b_t->shape).c_str()));
+                return false;
+            }
+            s.r = a_t->shape[0];
+            const int64_t want = s.target == "mlp.gate" ? c.router_lora_rank : c.lora_rank;
+            if (s.r != want || b_t->shape[1] != want) {
+                rc = pack_fail(err, RAD_E_SHAPE, s.a_name,
+                               fmt("carries %lld rank channels against a lora_b of %s; %s says %lld",
+                                   (long long) s.r, shape_str(b_t->shape).c_str(),
+                                   s.target == "mlp.gate" ? "router_lora_rank" : "lora_rank",
+                                   (long long) want));
+                return false;
+            }
+            s.K = a_t->shape[1];
+            s.N = b_t->shape[0];
+            if (s.K < 1 || s.N < 1) {
+                rc = pack_fail(err, RAD_E_SHAPE, s.a_name,
+                               fmt("is %s against a lora_b of %s; both extents have to be positive",
+                                   shape_str(a_t->shape).c_str(), shape_str(b_t->shape).c_str()));
+                return false;
+            }
+            if (rotates_lora_a(s.target) && s.K % kRotateWidth != 0) {
+                rc = pack_fail(err, RAD_E_UNSUPPORTED, s.a_name,
+                               fmt("has %lld columns; a rotated factor is folded in blocks of %lld",
+                                   (long long) s.K, (long long) kRotateWidth));
+                return false;
+            }
+            if (core) {
+                const LoopTensor* pd_t = nullptr;
+                const LoopTensor* rd_t = nullptr;
+                s.pd_name = p + s.target + ".pass_delta";
+                s.rd_name = p + s.target + ".rem_delta";
+                s.pd = need(s.pd_name, "a core site's gate needs its pass delta", &pd_t);
+                if (!s.pd) return false;
+                s.rd = need(s.rd_name, "a core site's gate needs its remaining-pass delta", &rd_t);
+                if (!s.rd) return false;
+                if (!slots_fit(pd_t) || !shape_is(pd_t, {cond, s.r})) return false;
+                if (!slots_fit(rd_t) || !shape_is(rd_t, {cond, s.r})) return false;
+            }
+            sites->push_back(std::move(s));
+        }
+        return true;
+    };
+
+    std::vector<PackSite> core_sites, coda_sites;
+    if (Q > 0) {
+        for (int i = 0; i < core_len; ++i)
+            if (!collect(i, true, &core_sites)) return rc;
+        if (core_sites.empty())
+            return fail(err, RAD_E_FORMAT,
+                        fmt("loop pack: no core step from 0 to %d carries a %s.lora_a, so the core_* "
+                            "family has nothing to pack", core_len - 1, kSiteOrder[0]));
+    }
+    for (int j = 0; j < n_coda_; ++j)
+        if (!collect(j, false, &coda_sites)) return rc;
+
+    /* One declaration carries one stride, and that is as true of the rank dimension as of the column
+     * one: `pool3` reads a factor operand as [sites][rank][pitch] (libr4d/r4d_lora_bf16.hip:749-753,
+     * used for `lora_a` at :854) and anything else dense. A family whose sites disagree on rank is
+     * therefore not one operand, and no padding fixes that -- the smaller site would read rows that
+     * do not exist. The published checkpoint has `lora_rank` and `router_lora_rank` both at 16, so
+     * this never fires on it; it fires on a sidecar that splits them. */
+    auto one_rank = [&](const std::vector<PackSite>& sites, const char* what) -> bool {
+        for (const PackSite& s : sites) {
+            if (s.r == sites[0].r) continue;
+            rc = pack_fail(err, RAD_E_SHAPE, s.a_name,
+                           fmt("carries %lld rank channels where %s's first site carries %lld; the "
+                               "family is one rank-3 operand and one declaration carries one stride",
+                               (long long) s.r, what, (long long) sites[0].r));
+            return false;
+        }
+        return true;
+    };
+    if (!one_rank(core_sites, "loop.core_a")) return rc;
+    if (!one_rank(coda_sites, "loop.coda_a")) return rc;
+
+    /* `loop.<core|coda>_a`: every site's A factor at a common row pitch, in site order, as
+     * [sites][rank][pitch]. Pitched because a K-split site -- `self_attn.o_proj`,
+     * `linear_attn.out_proj`, `mlp.shared_expert.down_proj` -- is read as [rank, k_len] at row pitch
+     * K_site with a column offset, and `RadOperand::cols` narrows the last dimension while keeping
+     * the declared width as the pitch (abi/rad_runtime.h:895-896, applied by
+     * core/runtime/issue.cpp:34-40). One declaration carries one stride, so the widest site decides
+     * for the family: `pitch` is the largest K here, and site `s` starts at `s * rank * pitch`.
+     * Rotation is still over the full, unsharded K -- the fold runs on the host, before any shard
+     * exists, and one H128 block must not straddle two ranks -- except `mlp.gate`, which is rounded
+     * only. The columns [K_i, pitch) are never read; they are zeros because the vector is
+     * value-initialised, which keeps the pack deterministic run to run and a byte-level comparison
+     * meaningful, and costs one memset. */
+    auto emit_a = [&](const std::vector<PackSite>& sites, const std::string& name) {
+        if (sites.empty()) return;                 /* nothing to declare, so nothing to emit */
+        const int64_t rank = sites[0].r;
+        int64_t pitch = 0;
+        for (const PackSite& s : sites) if (s.K > pitch) pitch = s.K;
+        const int64_t per_site = rank * pitch;
+        std::vector<uint16_t> v((size_t) (per_site * (int64_t) sites.size()), 0);
+        for (size_t si = 0; si < sites.size(); ++si) {
+            const PackSite& s = sites[si];
+            uint16_t* base = v.data() + (int64_t) si * per_site;
+            if (rotates_lora_a(s.target)) {
+                StTensor row;                      /* a view over the catalogue's F32 bytes */
+                row.dtype = RAD_F32;
+                row.shape = {s.K};
+                row.bytes = (uint64_t)(s.K * 4);
+                row.data = (const uint8_t*) s.a;
+                for (int64_t j = 0; j < s.r; ++j)
+                    lora::pack_fwht128_row(base + j * pitch, row, j * s.K, s.K);
+            } else {
+                for (int64_t j = 0; j < s.r; ++j)
+                    for (int64_t c = 0; c < s.K; ++c)
+                        base[j * pitch + c] = rad_f32_to_bf16(s.a[j * s.K + c]);
+            }
+        }
+        PackedFactor f = new_factor(name, RAD_BF16, {(int64_t) sites.size(), rank, pitch});
+        std::memcpy(f.bytes.data(), v.data(), v.size() * 2);
+        out->push_back(std::move(f));
+    };
+
+    /* `loop.<core|coda>_b`: pass-major, then site-major, then row-major within a site. With a
+     * uniform N the byte offset of site s of slot q is (q * n_sites + s) * N * r * 2; the real
+     * checkpoint's N varies by target, so the stride is the per-pass block and the intra-block
+     * offset is the running sum of the preceding sites' N * r. */
+    auto emit_b = [&](const std::vector<PackSite>& sites, const std::string& name, int passes,
+                      bool gated) {
+        int64_t per_pass = 0;
+        for (const PackSite& s : sites) per_pass += s.N * s.r;
+        std::vector<uint16_t> v((size_t)(per_pass * (passes > 0 ? passes : 1)));
+        for (int q = 0; q < (passes > 0 ? passes : 1); ++q) {
+            int64_t at = (int64_t) q * per_pass;
+            for (const PackSite& s : sites) {
+                std::vector<float> gate((size_t) s.r, 1.0f);
+                if (gated) {
+                    for (int64_t j = 0; j < s.r; ++j)
+                        gate[(size_t) j] = 1.0f + s.pd[(int64_t) p_slot[q] * s.r + j]
+                                              + s.rd[(int64_t) rem_slot[q] * s.r + j];
+                }
+                for (int64_t i = 0; i < s.N * s.r; ++i)
+                    v[(size_t)(at + i)] = rad_f32_to_bf16(s.b[i] * gate[(size_t)(i % s.r)]);
+                at += s.N * s.r;
+            }
+        }
+        PackedFactor f = gated && passes > 1
+                             ? new_factor(name, RAD_BF16, {(int64_t) passes, per_pass})
+                             : new_factor(name, RAD_BF16, {per_pass});
+        std::memcpy(f.bytes.data(), v.data(), v.size() * 2);
+        out->push_back(std::move(f));
+    };
+
+    /* One `alpha / rank` per output row: 32/16 is 2.0, exact in binary, and shared by every pass. */
+    auto emit_scale = [&](const std::vector<PackSite>& sites, const std::string& name) {
+        int64_t rows = 0;
+        for (const PackSite& s : sites) rows += s.N;
+        std::vector<float> v((size_t) rows);
+        int64_t at = 0;
+        for (const PackSite& s : sites) {
+            const float sc = (float) (c.lora_alpha / (double) s.r);
+            for (int64_t i = 0; i < s.N; ++i) v[(size_t)(at + i)] = sc;
+            at += s.N;
+        }
+        PackedFactor f = new_factor(name, RAD_F32, {rows});
+        std::memcpy(f.bytes.data(), v.data(), v.size() * 4);
+        out->push_back(std::move(f));
+    };
+
+    if (!core_sites.empty()) {
+        emit_a(core_sites, "loop.core_a");
+        emit_b(core_sites, "loop.core_b", Q, true);
+        emit_scale(core_sites, "loop.core_scale");
+    }
+    /* The coda is packed at every T, 1 included: its LoRAs run on pass 0, so at T=1 they are the
+     * only thing an adapter changes at all (design §2.4). No pass axis, and no gate to fold. */
+    if (!coda_sites.empty()) {
+        emit_a(coda_sites, "loop.coda_a");
+        emit_b(coda_sites, "loop.coda_b", 1, false);
+        emit_scale(coda_sites, "loop.coda_scale");
+    }
+    rollback.ok = true;
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ the two-way check */
+
+int loop_slot_constant(const std::string& name) {
+    static const std::string kPrefix = "loop.slot.";
+    if (!name.starts_with(kPrefix)) return -1;
+    const size_t n = name.size() - kPrefix.size();
+    if (n == 0 || n > 6) return -1;                 /* no digits, or not a row count worth having */
+    if (name.find('.', kPrefix.size()) != std::string::npos) return -1;
+    int v = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const char ch = name[kPrefix.size() + i];
+        if (ch < '0' || ch > '9') return -1;
+        v = v * 10 + (ch - '0');
+    }
+    return v;
+}
+
+std::string loop_buffer_key(const std::string& declared_name) {
+    if (declared_name.starts_with("loop.")) return declared_name;
+    const size_t at = declared_name.rfind(".loop.");
+    return at == std::string::npos ? declared_name : declared_name.substr(at + 1);
+}
+
+int check_pack_against_declared(const std::vector<Adapter::PackedFactor>& packed,
+                                const std::vector<DeclaredFactor>& declared, std::string* err) {
+    std::vector<std::string> no_buffer, no_factor, wrong_size, wrong_dtype;
+    int code = RAD_OK;
+
+    for (const DeclaredFactor& d : declared) {
+        const std::string key = loop_buffer_key(d.name);
+        if (!key.starts_with("loop.")) continue;    /* not this contract's business */
+        const Adapter::PackedFactor* f = nullptr;
+        for (const Adapter::PackedFactor& p : packed)
+            if (p.name == key) { f = &p; break; }
+        if (!f) {
+            const int slot = loop_slot_constant(key);
+            if (slot < 0) { no_factor.push_back(d.name); continue; }
+            /* The one declared buffer with no source tensor: the upload fills the declared extent
+             * with the constant, so it is satisfied here and only needs to be an I32 array. */
+            if (d.dtype != RAD_I32) {
+                wrong_dtype.push_back(fmt("%s is filled with the constant %d and so has to be declared "
+                                          "I32; it is declared %s", d.name.c_str(), slot,
+                                          rad_dtype_name((uint32_t) d.dtype)));
+                if (!code) code = RAD_E_DTYPE;
+            } else if (d.bytes < 0 || d.bytes % 4 != 0) {
+                wrong_size.push_back(fmt("%s is %lld bytes, which is not a whole number of I32 elements",
+                                         d.name.c_str(), (long long) d.bytes));
+                if (!code) code = RAD_E_SHAPE;
+            }
+            continue;
+        }
+        if (f->bytes.size() != (size_t) d.bytes) {
+            wrong_size.push_back(fmt("%s declares %lld bytes and the adapter packs %zu", d.name.c_str(),
+                                     (long long) d.bytes, f->bytes.size()));
+            if (!code) code = RAD_E_SHAPE;
+        }
+        if (f->dtype != d.dtype) {
+            wrong_dtype.push_back(fmt("%s is declared %s and the adapter packs it as %s", d.name.c_str(),
+                                      rad_dtype_name((uint32_t) d.dtype),
+                                      rad_dtype_name((uint32_t) f->dtype)));
+            if (!code) code = RAD_E_DTYPE;
+        }
+    }
+    for (const Adapter::PackedFactor& p : packed) {
+        bool found = false;
+        for (const DeclaredFactor& d : declared)
+            if (loop_buffer_key(d.name) == p.name) { found = true; break; }
+        if (!found) no_buffer.push_back(p.name);
+    }
+
+    if (no_buffer.empty() && no_factor.empty() && wrong_size.empty() && wrong_dtype.empty())
+        return RAD_OK;
+    if (!code) code = RAD_E_UNSUPPORTED;
+
+    /* One sentence naming every offender, so a single launch tells whoever wrote the other half all
+     * of what is wrong with it. */
+    std::string m = "the looped adapter and the declared buffers do not agree: ";
+    auto list = [](const std::vector<std::string>& v) {
+        std::string s;
+        for (size_t i = 0; i < v.size(); ++i) s += (i ? ", " : "") + v[i];
+        return s;
+    };
+    std::vector<std::string> parts;
+    if (!no_buffer.empty())
+        parts.push_back(fmt("%d packed factor(s) no declared buffer carries (%s)", (int) no_buffer.size(),
+                            list(no_buffer).c_str()));
+    if (!no_factor.empty())
+        parts.push_back(fmt("%d declared loop buffer(s) no packed factor carries (%s); every one is "
+                            "either a folded factor or a loop.slot.<N> constant",
+                            (int) no_factor.size(), list(no_factor).c_str()));
+    for (const std::string& s : wrong_size) parts.push_back(s);
+    for (const std::string& s : wrong_dtype) parts.push_back(s);
+    for (size_t i = 0; i < parts.size(); ++i) m += (i ? "; " : "") + parts[i];
+    return fail(err, code, m);
 }
 
 bool is_known_prefix(const std::string& name) {

@@ -35,12 +35,15 @@
 #include "loop/loop_adapter.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <initializer_list>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -334,10 +337,328 @@ Fixture make_fixture(std::vector<Spec> specs, const std::string& sidecar) {
 /* Nothing in it refused, with the published sidecar. */
 Fixture valid_fixture() { return make_fixture(full_grammar(), sidecar_json({})); }
 
+/* ------------------------------------------------------------------ writing values into a fixture
+ *
+ * The fold is what Stage 3 adds, and every one of its rules is a statement about a VALUE: which
+ * conditioning slot a pass reads, whether a `tanh` was applied, whether a `1` was added. The builder
+ * above leaves the data region a hole -- zeros -- which is right for the load cases and useless here,
+ * so a fold case pokes its own numbers into the tensors it reads. The offset is recomputed exactly as
+ * `make_fixture` computed it (the specs are sorted by name and laid out in that order), and the write
+ * lands at 8 + header_len + offset. Nothing is reallocated: a hole is written, not appended to, so a
+ * fold fixture costs the same blocks as a load fixture.
+ *
+ * Every value below is a small binary-exact number -- 1, 0.5, 0.25, 3, 0.0625 -- so a folded BF16
+ * result is exact rather than near, and the expectation in a case is a literal the reader can verify
+ * by hand. */
+std::vector<float> vfill(size_t n, float v) { return std::vector<float>(n, v); }
+const Spec* spec_of(const std::vector<Spec>& v, const std::string& name);
+
+/* One tensor filled with `v`, plus `at[i] = value` applied after it. */
+void poke(const Fixture& fx, const std::string& name, float v,
+          const std::vector<std::pair<size_t, float>>& at = {}) {
+    const Spec* s = spec_of(fx.specs, name);
+    size_t n = 1;
+    for (int64_t d : s->shape) n *= (size_t) d;
+    std::vector<float> buf = vfill(n, v);
+    for (const auto& kv : at) {
+        if (kv.first >= n) throw std::runtime_error(name + ": element " + std::to_string(kv.first) + " is past the tensor");
+        buf[kv.first] = kv.second;
+    }
+    size_t off = 0;
+    for (const Spec& t : fx.specs) {
+        if (&t == s) break;
+        off += spec_bytes(t);
+    }
+    int fd = ::open(fx.st_path.c_str(), O_WRONLY);
+    if (fd < 0) throw std::runtime_error("cannot reopen " + fx.st_path);
+    const ssize_t w = ::pwrite(fd, buf.data(), buf.size() * 4, (off_t)(8 + fx.header_len + off));
+    ::close(fd);
+    if (w != (ssize_t) (buf.size() * 4))
+        throw std::runtime_error("cannot write " + name + " into the fixture");
+}
+
+/* A conditioning tensor `[slots, w]` whose slot `s` holds `a*s + b` in every column: the way to make
+ * "which slot did this pass read" visible in one number. */
+const char* kFoldOrder[] = {
+    "linear_attn.in_proj_a", "linear_attn.in_proj_b", "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
+    "linear_attn.out_proj", "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+    "mlp.gate", "mlp.shared_expert.down_proj", "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"
+};
+
+/* The (target, K, N) of every packed site, core then coda, in the order the fold concatenates them.
+ * A site is kept when the grammar carries its `lora_a`, which is the rule under test: the same walk
+ * written twice, once here and once in the folder, is what makes the byte totals a check rather than
+ * a restatement. */
+struct FoldSite { std::string target, a_name; int64_t K, N; };
+
+std::vector<FoldSite> fold_sites_one(const std::vector<Spec>& v, const std::string& prefix, bool core) {
+    std::vector<FoldSite> out;
+    for (const char* t : kFoldOrder) {
+        const std::string base = prefix + (core ? "layer." : "") + t;
+        const Spec* a = nullptr;
+        for (const Spec& s : v) if (s.name == base + ".lora_a") { a = &s; break; }
+        if (!a) continue;
+        for (const Spec& s : v)
+            if (s.name == base + ".lora_b")
+                out.push_back(FoldSite{ t, base + ".lora_a", a->shape[1], s.shape[0] });
+    }
+    return out;
+}
+
+std::vector<FoldSite> fold_sites(const std::vector<Spec>& v, size_t* n_core) {
+    std::vector<FoldSite> out;
+    for (int i = 0; i < 16; ++i)
+        for (const FoldSite& s : fold_sites_one(v, "core_steps." + std::to_string(i) + ".", true))
+            out.push_back(s);
+    *n_core = out.size();
+    for (int j = 0; j < 8; ++j)
+        for (const FoldSite& s : fold_sites_one(v, "coda." + std::to_string(j) + ".", false))
+            out.push_back(s);
+    return out;
+}
+
+/* A positive pattern in every element of a rank-2 factor: never zero, and every value a small
+ * integer, so it survives the BF16 round-trip exactly. A fold that forgot the pitch would leave row
+ * 1's data inside row 0's padding, and this is what makes that visible. */
+void poke_pattern(const Fixture& fx, const std::string& name) {
+    const Spec* s = spec_of(fx.specs, name);
+    size_t off = 0;
+    for (const Spec& t : fx.specs) {
+        if (&t == s) break;
+        off += spec_bytes(t);
+    }
+    std::vector<float> buf;
+    for (int64_t row = 0; row < s->shape[0]; ++row)
+        for (int64_t c = 0; c < s->shape[1]; ++c) buf.push_back(1.0f + (float) ((row * 7 + c) % 13));
+    int fd = ::open(fx.st_path.c_str(), O_WRONLY);
+    if (fd < 0) throw std::runtime_error("cannot reopen " + fx.st_path);
+    const ssize_t w = ::pwrite(fd, buf.data(), buf.size() * 4, (off_t)(8 + fx.header_len + off));
+    ::close(fd);
+    if (w != (ssize_t) (buf.size() * 4))
+        throw std::runtime_error("cannot write " + name + " into the fixture");
+}
+
+/* A ramp over BOTH axes: element (slot, channel) = a * slot + b * channel. `poke_ramp` varies only
+ * the slot, which cannot show that a per-channel index is being honoured -- every channel reads the
+ * same number, so a fold that ignored the channel would pass. Used for the LoRA gates, whose whole
+ * point is that the gate is per rank channel. */
+void poke_grid(const Fixture& fx, const std::string& name, float a, float b) {
+    const Spec* s = spec_of(fx.specs, name);
+    size_t off = 0;
+    for (const Spec& t : fx.specs) {
+        if (&t == s) break;
+        off += spec_bytes(t);
+    }
+    std::vector<float> buf;
+    for (int64_t slot = 0; slot < s->shape[0]; ++slot)
+        for (int64_t ch = 0; ch < s->shape[1]; ++ch) buf.push_back(a * (float) slot + b * (float) ch);
+    int fd = ::open(fx.st_path.c_str(), O_WRONLY);
+    if (fd < 0) throw std::runtime_error("cannot reopen " + fx.st_path);
+    const ssize_t w = ::pwrite(fd, buf.data(), buf.size() * 4, (off_t)(8 + fx.header_len + off));
+    ::close(fd);
+    if (w != (ssize_t) (buf.size() * 4))
+        throw std::runtime_error("cannot write " + name + " into the fixture");
+}
+
+void poke_ramp(const Fixture& fx, const std::string& name, float a, float b) {
+    const Spec* s = spec_of(fx.specs, name);
+    size_t off = 0;
+    for (const Spec& t : fx.specs) {
+        if (&t == s) break;
+        off += spec_bytes(t);
+    }
+    std::vector<float> buf;
+    for (int64_t slot = 0; slot < s->shape[0]; ++slot)
+        for (int64_t c = 0; c < s->shape[1]; ++c) buf.push_back(a * (float) slot + b);
+    int fd = ::open(fx.st_path.c_str(), O_WRONLY);
+    if (fd < 0) throw std::runtime_error("cannot reopen " + fx.st_path);
+    const ssize_t w = ::pwrite(fd, buf.data(), buf.size() * 4, (off_t)(8 + fx.header_len + off));
+    ::close(fd);
+    if (w != (ssize_t) (buf.size() * 4))
+        throw std::runtime_error("cannot write " + name + " into the fixture");
+}
+
+/* The fold fixture: the published grammar, with the values the cases below read. */
+Fixture fold_fixture() {
+    Fixture fx = make_fixture(full_grammar(), sidecar_json({}));
+    /* Every `lora_a` first gets the positive pattern, before the handful of factors the cases below
+     * read exact values from are overwritten. The reason is the pitch: a packed family is only shown
+     * to be padded if its real columns hold something, or a test that the pad is zero passes on a
+     * family of zeros. */
+    size_t n_walk = 0;
+    for (const FoldSite& st : fold_sites(fx.specs, &n_walk)) poke_pattern(fx, st.a_name);
+    /* Both workspace gates get the same three terms -- base 0.25, +0.5 per pass slot, +1.0 per
+     * remaining-pass slot -- so at four passes the two families are handed the identical numbers
+     * 2.25, 1.75 and 1.25 and only the fold's one `tanh` can tell them apart: `loop.entry_scale`
+     * holds those sums, `loop.ws_gs` holds 1.5 times their tangents and `loop.wa_1mgs` 1.25 times
+     * their complements. None of 2.25, 1.75 and 1.25 is a representable tanh output, so a stray tanh
+     * on the mix side cannot hide as a rounding. */
+    poke(fx, "workspace_entry.g_mix_base", 0.25f);
+    poke_ramp(fx, "workspace_entry.g_mix_pass", 0.5f, 0.0f);
+    poke_ramp(fx, "workspace_entry.g_mix_rem", 1.0f, 0.0f);
+    poke(fx, "workspace_entry.g_state_base", 0.25f);
+    poke_ramp(fx, "workspace_entry.g_state_pass", 0.5f, 0.0f);
+    poke_ramp(fx, "workspace_entry.g_state_rem", 1.0f, 0.0f);
+    poke(fx, "workspace_entry.norm_s.weight", 0.5f);
+    poke(fx, "workspace_entry.norm_a.weight", 0.25f);
+    /* entry_a's two halves take the two gains: column 0 is stream `s` (x1.5), column kHc the start of
+     * stream `a` (x1.25), and the last element of the tensor is row 127's last `a` column. */
+    poke(fx, "workspace_entry.entry_a", 0.0f,
+         {{0, 1.0f}, {1, 3.0f}, {(size_t) kHc, 2.0f}, {(size_t) (2 * kHc), -1.0f},
+          {(size_t) (128 * 2 * kHc - 1), 0.5f}});
+    /* entry_b is the round-trip case: the two BF16 ties, one rounding down to an even mantissa and
+     * one up. A fold of the norm gains onto this factor would move both off 1.0. */
+    poke(fx, "workspace_entry.entry_b", 0.0f, {{0, 1.00390625f}, {1, 1.01171875f}});
+
+    /* Core step 0's mixer. `delta_kappa` 1.0 with the same two ramps as the gates, so slot (1,1) sums
+     * to 2.5 and `dk1` has to come out 3.5 -- the extra 1 is the fold's, and it is the whole
+     * difference between the two readings at every slot. `gamma` runs the ramps from 0.5 with nothing
+     * added, the mixer's norm of 0.5 gains `mix_a`'s columns by 1.5, and `mix_b` takes neither. */
+    poke(fx, "core_steps.0.mixer.delta_kappa", 1.0f);
+    poke_ramp(fx, "core_steps.0.mixer.dkappa_pass", 0.5f, 0.0f);
+    poke_ramp(fx, "core_steps.0.mixer.dkappa_rem", 1.0f, 0.0f);
+    poke(fx, "core_steps.0.mixer.gamma", 0.5f);
+    poke_ramp(fx, "core_steps.0.mixer.gamma_pass", 0.5f, 0.0f);
+    poke_ramp(fx, "core_steps.0.mixer.gamma_rem", 1.0f, 0.0f);
+    poke(fx, "core_steps.0.mixer.norm.weight", 0.5f);
+    poke(fx, "core_steps.0.mixer.mix_a", 0.0f, {{0, 2.0f}});
+    poke(fx, "core_steps.0.mixer.mix_b", 0.0f, {{0, 2.0f}});
+
+    /* Core step 0's first LoRA'd module. `lora_a`'s first row is e_1, the one input a FWHT row can be
+     * checked against without running one: H.e_1 alternates +-1, and the fold divides by 128, so the
+     * row has to come out +-0.0078125 in the first 128 columns and zero after. The gate is 2.5 at rank
+     * channel 0 of pass slot 1, and 2.5 + 0.1875 per channel, which BF16 holds exactly. */
+    poke(fx, "core_steps.0.layer.linear_attn.in_proj_a.lora_a", 0.0f, {{1, 1.0f}});
+    poke(fx, "core_steps.0.layer.linear_attn.in_proj_a.lora_b", 1.0f);
+    poke_grid(fx, "core_steps.0.layer.linear_attn.in_proj_a.pass_delta", 0.5f, 0.0625f);
+    poke_grid(fx, "core_steps.0.layer.linear_attn.in_proj_a.rem_delta", 1.0f, 0.125f);
+    /* The MoE router: the same gate arithmetic, and the one `lora_a` the fold must not rotate -- an
+     * all-ones row rotated would be 1 in 128 columns and zero in the other 127, so a tensor of
+     * 0x3f80 says it went straight through. */
+    /* Its last element is a BF16 tie: the unrotated path is a plain downcast, so it has to round to
+     * nearest-even like every other write here. */
+    poke(fx, "core_steps.0.layer.mlp.gate.lora_a", 1.0f,
+         {{(size_t) (kLoraRank * 2560 - 1), 1.01171875f}});
+    poke(fx, "core_steps.0.layer.mlp.gate.lora_b", 1.0f);
+    poke_grid(fx, "core_steps.0.layer.mlp.gate.pass_delta", 0.5f, 0.0625f);
+    poke_grid(fx, "core_steps.0.layer.mlp.gate.rem_delta", 1.0f, 0.125f);
+    /* The coda's first module: rotated like the core's, gated by nothing, at every pass count. */
+    poke(fx, "coda.0.linear_attn.in_proj_a.lora_a", 0.0f, {{1, 1.0f}});
+    poke(fx, "coda.0.linear_attn.in_proj_a.lora_b", 1.0f);
+    return fx;
+}
+
+/* ------------------------------------------------------------------ packed factors */
+using Factor = loop::Adapter::PackedFactor;
+
+const Factor* factor_of(const std::vector<Factor>& f, const std::string& name) {
+    for (const Factor& x : f) if (x.name == name) return &x;
+    return nullptr;
+}
+int64_t bytes_of(const std::vector<Factor>& f, const std::string& name) {
+    const Factor* x = factor_of(f, name);
+    return x ? (int64_t) x->bytes.size() : -1;
+}
+int64_t total_of(const std::vector<Factor>& f) {
+    int64_t n = 0;
+    for (const Factor& x : f) n += (int64_t) x.bytes.size();
+    return n;
+}
+
+/* The published grammar with values in it, loaded at `passes` and folded, once per `passes`: the
+ * table is 131 MB at two passes and 209 MB at eight, every case below reads one number out of it, and
+ * rebuilding it per case would make the fold the most expensive thing in the suite for no reason. */
+const std::vector<Factor>& fold_at(int passes) {
+    static std::map<int, std::vector<Factor>> cache;
+    const auto it = cache.find(passes);
+    if (it != cache.end()) return it->second;
+    /* One fixture for every pass count: the file it writes does not depend on --loop-passes, only
+     * the load does, so the folds at 1, 2, 4 and 8 share one 281 MB file and one pattern fill. */
+    static const Fixture fx = fold_fixture();
+    loop::Adapter ad;
+    std::string err;
+    const int rc = ad.load(fx.dir, passes, &err);
+    if (rc != RAD_OK)
+        throw std::runtime_error("the fold fixture refused to load at --loop-passes " +
+                                 std::to_string(passes) + ": " + err);
+    std::vector<Factor> out;
+    const int pc = ad.pack(&out, &err);
+    if (pc != RAD_OK) throw std::runtime_error("the fold fixture refused to pack: " + err);
+    return cache.emplace(passes, std::move(out)).first->second;
+}
+
+/* A case cannot read a factor that is not there. */
+#define NEED_FACTOR(f_, name_)                                                            \
+    do {                                                                                  \
+        ++::radtest::checks();                                                             \
+        if (factor_of((f_), (name_)) == nullptr) {                                         \
+            ::radtest::fail(__FILE__, __LINE__, std::string("pack() emitted no factor named ") + (name_)); \
+            return;                                                                       \
+        }                                                                                 \
+    } while (0)
+
+uint16_t bf16_at(const Factor& f, size_t i) {
+    uint16_t v = 0;
+    std::memcpy(&v, f.bytes.data() + i * 2, 2);
+    return v;
+}
+/* What the card multiplies by: a BF16 factor's element widened back to float, which is exact. */
+float bf16_as_f32(const Factor& f, size_t i) {
+    const uint32_t bits = (uint32_t) bf16_at(f, i) << 16;
+    float v = 0;
+    std::memcpy(&v, &bits, 4);
+    return v;
+}
+float f32_at(const Factor& f, size_t i) {
+    float v = 0;
+    std::memcpy(&v, f.bytes.data() + i * 4, 4);
+    return v;
+}
+
+/* The bits a float occupies when it is exactly representable in BF16: every gate, gain and product
+ * the cases below poke is a multiple of a negative power of two, so the fold rounds nothing and the
+ * expectation is a comparison of bits rather than a tolerance. The two tie cases state their literals
+ * by hand instead -- there, what is under test is exactly this rounding. */
+uint16_t exact_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t) (u >> 16);
+}
+
+/* Every element of a BF16 factor, or of a slice of one, at the value it should hold. */
+bool bf16_all(const Factor& f, size_t from, size_t to, uint16_t v) {
+    for (size_t i = from; i < to && i * 2 + 2 <= f.bytes.size(); ++i) if (bf16_at(f, i) != v) return false;
+    return true;
+}
+bool f32_all(const Factor& f, float v) {
+    for (size_t i = 0; i * 4 + 4 <= f.bytes.size(); ++i) if (f32_at(f, i) != v) return false;
+    return true;
+}
+
+/* The fold's own site order, spelled here rather than read from the implementation: a case that used
+ * the same list to compute an offset would not notice the implementation reorder it. */
+/* The byte totals the fold owes a family of sites. The `a` family is pitched -- every site at the
+ * widest K in the family, so n_sites * rank * pitch -- while `b` and the scale run ragged on N,
+ * which is never split. All three in the dtype the table writes. */
+struct FamilyBytes { int64_t a, b, scale, pitch; };
+FamilyBytes family_bytes(const std::vector<FoldSite>& sites, size_t from, size_t to, int passes) {
+    int64_t nb = 0, pitch = 0;
+    for (size_t i = from; i < to; ++i) {
+        nb += sites[i].N;
+        if (sites[i].K > pitch) pitch = sites[i].K;
+    }
+    const int64_t r = kLoraRank;
+    const int64_t q = passes > 1 ? passes - 1 : 0;
+    const int64_t n = (int64_t) (to - from);
+    return FamilyBytes{ n * r * pitch * 2, q * r * nb * 2, nb * 4, pitch };
+}
+
 /* ------------------------------------------------------------------ spec editing */
+/* The specs are sorted by name before they are written, which is the order `make_fixture` lays the
+ * data region out in and so the order `poke` walks to find a tensor's offset. */
 const Spec* spec_of(const std::vector<Spec>& v, const std::string& name) {
     for (const Spec& s : v) if (s.name == name) return &s;
-    throw std::runtime_error("the fixture has no tensor " + name);
+    return nullptr;
 }
 
 Spec* find_spec(std::vector<Spec>* v, const std::string& name) {
@@ -1138,6 +1459,642 @@ TEST(real_checkpoint_matches_the_published_catalogue) {
     std::sort(theirs.begin(), theirs.end());
     CHECK_EQ(theirs.size(), mine.size());
     CHECK(theirs == mine);
+}
+
+/* ------------------------------------------------------------------ Stage 3: the fold
+ *
+ * The cases below read one number out of a folded table, so the fixture pokes binary-exact values
+ * into the tensors the fold reads and every expectation is a literal computed by hand from the rules
+ * in loop_adapter.h -- which conditioning slot a pass reads, where the one `tanh` goes, that a
+ * `(1 + w)` lands on the consuming factor rather than on the gate, that the gate multiplies B and not
+ * the scale, and that the rotation is decided by target name. Nothing here reimplements the fold:
+ * where a check needs a sum, the sum is the three poked terms, not a call to the code under test.
+ */
+
+TEST(pack_reads_pass_conditioning_slots_from_both_ends) {
+    /* At four passes the three extra passes read conditioning slots (0,2), (1,1) and (2,0). Both gate
+     * families were poked with the same three terms, 0.25 + 0.5*p_idx + 1.0*rem_idx, so the two other
+     * rules that look plausible give different numbers: reading both deltas from the same end gives
+     * 0.25, 1.75, 3.25, and padding from the other end first gives 1.25, 1.75, 2.25. All three agree
+     * at the middle slot, which is why the case checks the outer pair. */
+    const std::vector<Factor>& f = fold_at(4);
+    NEED_FACTOR(f, "loop.entry_scale");
+    const Factor* es = factor_of(f, "loop.entry_scale");
+    REQUIRE(es != nullptr);
+    REQUIRE_EQ(es->dims.size(), (size_t) 2);
+    CHECK_EQ(es->dims[0], (int64_t) 3);              /* Q = T - 1: pass 0 is base-only */
+    CHECK_EQ(es->dims[1], kHc);
+    CHECK_EQ(es->dtype, RAD_F32);
+    CHECK_EQ(f32_at(*es, 0), 2.25f);
+    CHECK_EQ(f32_at(*es, (size_t) kHc), 1.75f);
+    CHECK_EQ(f32_at(*es, 2 * (size_t) kHc), 1.25f);
+    /* The last channel of the last slot: a row stride off by anything misses this and still gets the
+     * first column of every slot right. */
+    CHECK_EQ(f32_at(*es, 3 * (size_t) kHc - 1), 1.25f);
+    /* Q, not T: a fourth slot would be a pass reading conditioning that does not exist. */
+    CHECK_EQ(es->bytes.size(), (size_t) (3 * kHc * 4));
+}
+
+TEST(pack_applies_the_one_tanh_to_the_state_gate_only) {
+    /* Same three terms in both families, so the only thing that can separate them is the tanh. The
+     * mix gate is the sum as it stands -- 2.25 could not be the output of a tanh -- and the state gate
+     * is tanh(2.25) = 0.9780261, scaled by (1 + 0.5) for the state stream and (1 - it) by (1 + 0.25)
+     * for the alternative, which is the blend the entry writes. */
+    const std::vector<Factor>& f = fold_at(4);
+    NEED_FACTOR(f, "loop.ws_gs");
+    NEED_FACTOR(f, "loop.wa_1mgs");
+    const Factor* ws = factor_of(f, "loop.ws_gs");
+    const Factor* wm = factor_of(f, "loop.wa_1mgs");
+    const Factor* es = factor_of(f, "loop.entry_scale");
+    REQUIRE(es != nullptr);
+    CHECK_EQ(ws->dims.size(), (size_t) 2);
+    CHECK_EQ(ws->dims[0], (int64_t) 3);
+    CHECK_EQ(ws->dtype, RAD_BF16);              /* a `mul`'s `b` beside BF16 activations */
+    CHECK_EQ(wm->dtype, RAD_BF16);
+    CHECK_EQ(es->dtype, RAD_F32);               /* lora_expand's `scale`, read as float */
+    CHECK_EQ(f32_at(*es, 0), 2.25f);            /* no tanh, no gain */
+    /* Each blend factor is the product rounded once, last, to BF16. The decimal in each comment is
+     * the exact F32 product; what the card gets is the nearest BF16 to it, and both are pinned so a
+     * second rounding -- or none -- is visible rather than merely a different last digit. */
+    CHECK_EQ(bf16_at(*ws, 0), (uint16_t) 0x3fbc);   /* tanh(2.25) * 1.5 = 1.46703917 */
+    CHECK_EQ(bf16_as_f32(*ws, 0), 1.46875f);
+    CHECK_EQ(bf16_at(*wm, 0), (uint16_t) 0x3ce1);   /* (1 - tanh(2.25)) * 1.25 = 0.027467357 */
+    CHECK_EQ(bf16_as_f32(*wm, 0), 0.0274658203125f);
+    CHECK_EQ(bf16_at(*ws, (size_t) kHc), (uint16_t) 0x3fb5);   /* tanh(1.75) * 1.5 = 1.41206331 */
+    CHECK_EQ(bf16_at(*wm, (size_t) kHc), (uint16_t) 0x3d96);   /* 0.073280577 */
+    CHECK_EQ(bf16_at(*ws, 2 * (size_t) kHc), (uint16_t) 0x3fa3);  /* tanh(1.25) * 1.5 = 1.27242546 */
+    CHECK_EQ(bf16_at(*wm, 2 * (size_t) kHc), (uint16_t) 0x3e42);  /* 0.18964545 */
+    /* The blend the two are read as: 1.46875 + 0.02746582 is 1.49621582, where the exact products sum
+     * to 1.49450653. Both are far from 1.0 -- the two streams' norms are poked to 1.5 and 1.25 -- and
+     * far from either bare gate, so neither factor may be `gs_eff` on its own. */
+    CHECK_NEAR(bf16_as_f32(*ws, 0) + bf16_as_f32(*wm, 0), 1.49621582f, 1e-6f);
+}
+
+TEST(pack_folds_the_mixer_gates_and_their_norm) {
+    /* Step 0's mixer: `delta_kappa` 1.0 with `dkappa_pass` 0.5 per slot and `dkappa_rem` 1.0 per
+     * slot, so slot (1,1) sums to 2.5 and `dk1` has to read 3.5 -- the extra 1 is the fold, and at
+     * every one of the three slots it is the difference between the two readings. `gamma` runs the
+     * same ramp from 0.5 with no 1 added, and stays F32 because it rides a per-channel F32 scale. */
+    const std::vector<Factor>& f = fold_at(4);
+    NEED_FACTOR(f, "loop.dk1");
+    NEED_FACTOR(f, "loop.gamma_scale");
+    const Factor* dk = factor_of(f, "loop.dk1");
+    const Factor* gm = factor_of(f, "loop.gamma_scale");
+    REQUIRE_EQ(dk->dims.size(), (size_t) 3);
+    CHECK_EQ(dk->dims[0], (int64_t) 16);            /* one slice per core step */
+    CHECK_EQ(dk->dims[1], (int64_t) 3);             /* and one per extra pass */
+    CHECK_EQ(dk->dims[2], kHc);
+    CHECK_EQ(dk->dtype, RAD_BF16);                  /* the residual `mul`'s `b` operand */
+    CHECK_EQ(gm->dtype, RAD_F32);                   /* lora_expand's scale stays F32 */
+    /* Step 0 begins each factor, so offset q * kHc is (step 0, slot q, channel 0). */
+    CHECK_EQ(bf16_at(*dk, 0), exact_bf16(4.0f));    /* 1 + (1 + 0 + 2), and exactly representable */
+    CHECK_EQ(bf16_at(*dk, (size_t) kHc), exact_bf16(3.5f));   /* 1 + (1 + 0.5 + 1) */
+    CHECK_EQ(bf16_at(*dk, 2 * (size_t) kHc), exact_bf16(3.0f)); /* 1 + (1 + 1 + 0) */
+    CHECK_EQ(f32_at(*gm, 0), 2.5f);                 /* 0.5 + 0 + 2, no +1 and no tanh */
+    CHECK_EQ(f32_at(*gm, (size_t) kHc), 2.0f);      /* 0.5 + 0.5 + 1 */
+    CHECK_EQ(f32_at(*gm, 2 * (size_t) kHc), 1.5f);  /* 0.5 + 1 + 0 */
+    /* Step 1 was never poked, so its slice -- one Q-stride in -- carries the fold of zeros: gamma 0,
+     * and dk1 the lone 1 it always adds. A stride that read slots fastest would land here on step 0's
+     * 4.0 / 2.5 instead. */
+    const size_t step1 = (size_t) 3 * (size_t) kHc;
+    CHECK_EQ(bf16_at(*dk, step1), exact_bf16(1.0f));
+    CHECK_EQ(f32_at(*gm, step1), 0.0f);
+    /* The mixer's own norm folds into the consuming factor: mix_a's columns gain (1 + 0.5), mix_b is
+     * the low-rank projection out of the mixer and takes nothing. */
+    const Factor* ma = factor_of(f, "loop.mix_a");
+    const Factor* mb = factor_of(f, "loop.mix_b");
+    REQUIRE(ma != nullptr && mb != nullptr);
+    CHECK_EQ(ma->dtype, RAD_BF16);
+    CHECK_EQ(bf16_at(*ma, 0), exact_bf16(3.0f));    /* 2.0 * 1.5 */
+    CHECK_EQ(bf16_at(*mb, 0), exact_bf16(2.0f));    /* 2.0, unchanged */
+    const size_t mix_step1 = (size_t) kMixerRank * (size_t) kHc;
+    CHECK_EQ(bf16_at(*ma, mix_step1), (uint16_t) 0);
+}
+
+TEST(pack_folds_the_grouped_norm_gains_into_the_entry_factors) {
+    /* entry_a is read against the two normalised streams concatenated, so (1 + norm_s) belongs on its
+     * first kHc columns and (1 + norm_a) on its second half -- a gain on the wrong half is a wrong
+     * entry at every token, and entry_b, which is read before the norm, takes neither. */
+    const std::vector<Factor>& f = fold_at(4);
+    NEED_FACTOR(f, "loop.entry_a");
+    NEED_FACTOR(f, "loop.entry_b");
+    const Factor* ea = factor_of(f, "loop.entry_a");
+    const Factor* eb = factor_of(f, "loop.entry_b");
+    REQUIRE_EQ(ea->dims.size(), (size_t) 2);
+    CHECK_EQ(ea->dims[0], (int64_t) kMixerRank);
+    CHECK_EQ(ea->dims[1], (int64_t) (2 * kHc));
+    CHECK_EQ(bf16_at(*ea, 0), exact_bf16(1.5f));                    /* 1.0 * (1 + 0.5) */
+    CHECK_EQ(bf16_at(*ea, 1), exact_bf16(4.5f));                    /* 3.0 * (1 + 0.5) */
+    CHECK_EQ(bf16_at(*ea, (size_t) kHc), exact_bf16(2.5f));         /* 2.0 * (1 + 0.25) */
+    CHECK_EQ(bf16_at(*ea, (size_t) (2 * kHc)), exact_bf16(-1.5f));  /* row 1, stream s */
+    CHECK_EQ(bf16_at(*ea, (size_t) (128 * 2 * kHc - 1)), exact_bf16(0.625f));
+    /* The two BF16 ties, both of which the fold has to round to nearest-even. 1 + 2^-8 is exactly
+     * halfway between 1.0 and 1 + 2^-7 and takes the even mantissa 0x3f80; 1 + 3*2^-8 is halfway
+     * between 1 + 2^-7 and 1 + 2^-6 and takes 0x3f82. Truncation, the usual wrong answer, would give
+     * 0x3f80 and 0x3f81. */
+    CHECK_EQ(bf16_at(*eb, 0), (uint16_t) 0x3f80);
+    CHECK_EQ(bf16_at(*eb, 1), (uint16_t) 0x3f82);
+    CHECK_EQ(bf16_at(*eb, 2), (uint16_t) 0x0000);                   /* untouched, not 0.5 * something */
+}
+
+TEST(pack_rotates_lora_a_by_target_and_not_by_shape) {
+    /* The rotation is the trunk's own fwht128: for the unnormalised H, a one-hot row at column 1 comes
+     * out as H.e_1 / 128, which alternates +2^-7, -2^-7 for the first 128 columns and is zero for the
+     * rest of the row -- the other 19 blocks of that row were zeros and a Hadamard of zeros is zeros.
+     * mlp.gate.lora_a is the same [16, 2560] extent as self_attn.q_proj and is the one target the fold
+     * must leave alone, because its activation is BF16 and not int8 codes: an all-ones row left alone
+     * is 128 columns of 0x3f80, where rotated it would be one 0x3f80 and 127 zeros. */
+    const std::vector<Factor>& f = fold_at(4);
+    NEED_FACTOR(f, "loop.core_a");
+    const Factor* ca = factor_of(f, "loop.core_a");
+    CHECK_EQ(ca->dtype, RAD_BF16);
+    /* Pitched, rank 3, and site 0 starts at element 0 either way, so the rotation is read at the
+     * same place it always was. */
+    const size_t pitch = (size_t) ca->dims[2];
+    REQUIRE_EQ(ca->dims.size(), (size_t) 3);
+    CHECK_EQ(ca->dims[1], kLoraRank);
+    bool alternating = true;
+    for (size_t i = 0; i < 128; ++i)
+        if (bf16_at(*ca, i) != (i % 2 ? (uint16_t) 0xbc00 : (uint16_t) 0x3c00)) alternating = false;
+    CHECK(alternating);                             /* +1/128, -1/128, ...: (-1)^popcount(i & 1) */
+    /* The rest of row 0 of that row's site: the remaining 2432 real columns were zeros and a
+     * Hadamard of zeros is zeros, and then the padding to the pitch. */
+    CHECK(bf16_all(*ca, 128, pitch, (uint16_t) 0));
+    /* mlp.gate is the sixth site of core step 0 -- the step has no self_attn leaves -- and under the
+     * pitch its site block starts at 5 * rank * pitch, not at the running sum of the K before it.
+     * Each of its rows is 2560 columns of 0x3f80 and then pitch - 2560 columns of zeros. */
+    const size_t router_at = (size_t) (5 * kLoraRank * pitch);
+    for (int64_t row = 0; row < kLoraRank; ++row) {
+        const size_t at = router_at + (size_t) (row * pitch);
+        CHECK(bf16_all(*ca, at, at + 2559, (uint16_t) 0x3f80));
+        /* The tie, on the same unrotated path: 1 + 3*2^-8 rounds up to 0x3f82, where truncation
+         * would give 0x3f81 and a rotation would give something near zero. */
+        CHECK_EQ(bf16_at(*ca, at + 2559), (uint16_t) (row == kLoraRank - 1 ? 0x3f82 : 0x3f80));
+        CHECK(bf16_all(*ca, at + 2560, at + pitch, (uint16_t) 0));
+    }
+    /* And the coda rotates what the core rotates: the same e_1 row, the same alternating first block. */
+    const Factor* oa = factor_of(f, "loop.coda_a");
+    REQUIRE(oa != nullptr);
+    bool coda_rotated = true;
+    for (size_t i = 0; i < 128; ++i)
+        if (bf16_at(*oa, i) != (i % 2 ? (uint16_t) 0xbc00 : (uint16_t) 0x3c00)) coda_rotated = false;
+    CHECK(coda_rotated);
+    CHECK(bf16_all(*oa, 128, (size_t) oa->dims[2], (uint16_t) 0));
+}
+
+TEST(the_a_families_are_pitched_to_their_widest_site) {
+    /* The two `a` families are [sites][rank][pitch] with pitch the widest K in the family, because a
+     * K-split site is read at row pitch K_site with a column offset and one declaration carries one
+     * stride for the whole family. Two things are under test: the closed form of the total, and that
+     * the columns between a site's K and the pitch are zeros the fold wrote -- the fixture put a
+     * positive pattern into every `lora_a`, so a fold that laid its rows out at stride K_i instead of
+     * the pitch would leave row 1's data inside row 0's padding. The two sites that set the pitch of
+     * this checkpoint's families are `linear_attn.out_proj`, in every step and every coda group, and
+     * `self_attn.o_proj`, in the sparse-attention ones, both [16, 6144]; the narrowest is
+     * `mlp.shared_expert.down_proj` at [16, 640], which takes 5504 zero columns per row. */
+    const std::vector<Factor>& f = fold_at(4);
+    size_t n_core = 0;
+    const std::vector<FoldSite> sites = fold_sites(full_grammar(), &n_core);
+    const struct { const char* name; size_t from, to; } fam[2] = {
+        { "loop.core_a", 0, n_core }, { "loop.coda_a", n_core, sites.size() },
+    };
+    for (const auto& g : fam) {
+        const Factor* a = factor_of(f, g.name);
+        REQUIRE(a != nullptr);
+        REQUIRE_EQ(a->dims.size(), (size_t) 3);
+        int64_t pitch = 0;
+        for (size_t i = g.from; i < g.to; ++i) if (sites[i].K > pitch) pitch = sites[i].K;
+        const int64_t n = (int64_t) (g.to - g.from);
+        CHECK_EQ(a->dims[0], n);
+        CHECK_EQ(a->dims[1], kLoraRank);
+        CHECK_EQ(a->dims[2], pitch);
+        CHECK_EQ(pitch, (int64_t) 6144);
+        CHECK_EQ(a->bytes.size(), (size_t) (n * kLoraRank * pitch * 2));
+        size_t over = 0, pad = 0, empty = 0;
+        for (size_t i = g.from; i < g.to; ++i) {
+            if (sites[i].K > pitch) ++over;                        /* impossible, and fatal if not */
+            const size_t base = (i - g.from) * (size_t) (kLoraRank * pitch);
+            if (bf16_at(*a, base) == 0) ++empty;                   /* the pattern did not land here */
+            for (int64_t row = 0; row < kLoraRank; ++row)
+                if (!bf16_all(*a, base + (size_t) (row * pitch + sites[i].K),
+                              base + (size_t) ((row + 1) * pitch), (uint16_t) 0)) ++pad;
+        }
+        CHECK_EQ(over, (size_t) 0);
+        CHECK_EQ(empty, (size_t) 0);
+        CHECK_EQ(pad, (size_t) 0);
+        if (over || pad || empty)
+            ::radtest::fail(__FILE__, __LINE__,
+                            std::string(g.name) + ": " + std::to_string(over) + " site(s) wider than "
+                            "the pitch, " + std::to_string(pad) + " row(s) with a non-zero pad, "
+                            + std::to_string(empty) + " site(s) whose data never arrived");
+    }
+    /* The two closed forms, as literals. */
+    CHECK_EQ(bytes_of(f, "loop.core_a"), (int64_t) 27525120);      /* 140 * 16 * 6144 * 2 */
+    CHECK_EQ(bytes_of(f, "loop.coda_a"), (int64_t) 13762560);      /*  70 * 16 * 6144 * 2 */
+}
+
+TEST(pack_folds_the_lora_gate_into_b_and_keeps_the_scale_at_alpha_over_rank) {
+    /* gate = 1 + pass_delta[p_idx] + rem_delta[rem_idx], per rank channel, and it multiplies B. The
+     * scale stays alpha / rank = 32 / 16 = 2.0 for every output row of every pass. Folding the gate
+     * into the scale instead, which is the same mistake in another place, would leave B at 1.0 and put
+     * 6.0 in a scale whose every one of 361600 elements is 2.0. */
+    const std::vector<Factor>& f = fold_at(4);
+    NEED_FACTOR(f, "loop.core_b");
+    NEED_FACTOR(f, "loop.core_scale");
+    const Factor* cb = factor_of(f, "loop.core_b");
+    const Factor* cs = factor_of(f, "loop.core_scale");
+    CHECK_EQ(cs->dtype, RAD_F32);
+    CHECK(f32_all(*cs, 2.0f));                      /* every one of 361600 rows */
+    REQUIRE_EQ(cb->dims.size(), (size_t) 2);
+    CHECK_EQ(cb->dtype, RAD_BF16);
+    /* pass_delta (slot, channel) = 0.5*slot + 0.0625*channel and rem_delta = 1.0*slot + 0.125*channel,
+     * both written by `poke_grid` so the channels differ, and lora_b is 1.0 everywhere -- so every
+     * element here is the gate itself, and every value below is exact in BF16. The channel column is
+     * what makes the +1 and +15 assertions below mean something: a gate read at one channel for the
+     * whole block would give 2.5 at all three. */
+    const size_t per_pass = (size_t) cb->dims[1];
+    CHECK_EQ(cb->dims[0], (int64_t) 3);
+    CHECK_EQ(cb->bytes.size(), (size_t) (3 * per_pass * 2));
+    CHECK_EQ(bf16_at(*cb, 0), exact_bf16(3.0f));                    /* slot (0,2): 1+0+2 */
+    CHECK_EQ(bf16_at(*cb, per_pass), exact_bf16(2.5f));             /* slot (1,1): 1+0.5+1 */
+    CHECK_EQ(bf16_at(*cb, per_pass + 1), exact_bf16(2.6875f));      /* + 0.1875 per rank channel */
+    CHECK_EQ(bf16_at(*cb, per_pass + 15), exact_bf16(5.3125f));
+    CHECK_EQ(bf16_at(*cb, 2 * per_pass), exact_bf16(2.0f));         /* slot (2,0): 1+1+0 */
+    /* The coda has no pass dim and no gate at all, so its B is its lora_b. */
+    const Factor* ob = factor_of(f, "loop.coda_b");
+    REQUIRE(ob != nullptr);
+    CHECK_EQ(ob->dims.size(), (size_t) 1);
+    CHECK_EQ(bf16_at(*ob, 0), exact_bf16(1.0f));
+}
+
+TEST(pack_lays_core_b_pass_major_then_site_major) {
+    /* The N a site contributes is its lora_b's rows and it varies by target -- 48 for in_proj_a, 10240
+     * for in_proj_qkv -- so the intra-pass stride is the running sum of the sites before it, not a
+     * per-site block. With one N throughout the two readings coincide, and the last two sites of a
+     * step both have N = 640, so their stride is the closed form (640 * 16 * 2 bytes) all the same. */
+    const std::vector<Factor>& f = fold_at(4);
+    NEED_FACTOR(f, "loop.core_b");
+    const Factor* cb = factor_of(f, "loop.core_b");
+    size_t n_core = 0;
+    const std::vector<FoldSite> sites = fold_sites(full_grammar(), &n_core);
+    REQUIRE(n_core > 5);
+    int64_t block = 0, before5 = 0, before7 = 0, before8 = 0;
+    for (size_t i = 0; i < n_core; ++i) {
+        if (i == 5) before5 = block;
+        if (i == 7) before7 = block;
+        if (i == 8) before8 = block;
+        block += sites[i].N * kLoraRank;
+    }
+    CHECK_EQ(cb->dims[1], block);
+    CHECK_EQ(cb->bytes.size(), (size_t) (3 * block * 2));
+    /* Site 5 of step 0 is mlp.gate, whose gate at slot (1,1) is 2.5. */
+    CHECK_EQ(bf16_at(*cb, (size_t) (block + before5)), exact_bf16(2.5f));
+    /* The reading this rules out: a uniform stride of the first site's N puts site 5 at
+     * 5 * 48 * 16 elements into the pass, which is inside site 2 -- in_proj_qkv, whose lora_b was
+     * never poked. So where the fold puts the router's 2.5, that reading finds a zero, and the two
+     * offsets are 300,800 elements apart. */
+    CHECK_EQ(bf16_at(*cb, (size_t) (block + 5 * 48 * kLoraRank)), (uint16_t) 0);
+    /* gate_proj and up_proj, adjacent and both N = 640. */
+    CHECK_EQ(before8 - before7, 640 * (int64_t) kLoraRank);
+}
+
+TEST(pack_packs_the_coda_alone_at_one_pass) {
+    /* One pass is not the baseline: the coda's LoRAs run on pass 0, so at T=1 they are the only thing
+     * an adapter changes. Everything with a pass axis -- the entry, the mixers, the core -- has no
+     * slot to be read from and is not emitted at all. */
+    Fixture fx = valid_fixture();
+    loop::Adapter ad;
+    std::string err;
+    REQUIRE_EQ(ad.load(fx.dir, 1, &err), RAD_OK);
+    std::vector<Factor> out;
+    const int rc = ad.pack(&out, &err);
+    if (rc != RAD_OK)
+        ::radtest::fail(__FILE__, __LINE__,
+                        std::string("pack() at one pass refused: ") + rad_strerror(rc) + " -- " + err);
+    size_t coda_bytes = 0;
+    for (const Factor& x : out) {
+        CHECK(x.name != "loop.entry_a" && x.name != "loop.entry_b" && x.name != "loop.entry_scale");
+        CHECK(x.name != "loop.ws_gs" && x.name != "loop.wa_1mgs");
+        CHECK(x.name != "loop.mix_a" && x.name != "loop.mix_b");
+        CHECK(x.name != "loop.gamma_scale" && x.name != "loop.dk1");
+        CHECK(x.name != "loop.core_a" && x.name != "loop.core_b" && x.name != "loop.core_scale");
+        if (starts_with(x.name, "loop.coda")) coda_bytes += x.bytes.size();
+    }
+    CHECK_EQ(out.size(), (size_t) 3);              /* coda_a, coda_b, coda_scale and nothing else */
+    /* The coda is 70 sites: 6 gated-delta-net groups of 9 leaves and 2 sparse-attention groups of 8. */
+    size_t n_core = 0;
+    const std::vector<FoldSite> sites = fold_sites(full_grammar(), &n_core);
+    const FamilyBytes o = family_bytes(sites, n_core, sites.size(), 2);   /* the coda has one copy */
+    CHECK_EQ((int64_t) coda_bytes, o.a + o.b + o.scale);
+    CHECK_EQ(coda_bytes, (size_t) 20271360);   /* 13,762,560 pitched a + 5,785,600 b + 723,200 scale */
+}
+
+TEST(pack_packs_the_sites_the_grammar_carries_and_its_size_is_their_sum) {
+    /* Two passes: the entry, the mixers and the core appear beside the coda, and every factor's size
+     * is the site list's arithmetic. */
+    const std::vector<Factor>& f = fold_at(2);
+    size_t n_core = 0;
+    const std::vector<FoldSite> sites = fold_sites(full_grammar(), &n_core);
+    /* The published checkpoint's shape table, counted the way the fold walks it: 12 gated-delta-net
+     * steps of 9 sites and 4 sparse-attention steps (3, 7, 11, 15) of 8 make 140 core sites, and the
+     * coda's 6 + 2 groups make 70. Every one of them carries mlp.gate, whose lora_a is not rotated --
+     * rotation is a property of the target, not of whether the site exists. */
+    CHECK_EQ(n_core, (size_t) 140);
+    CHECK_EQ(sites.size(), (size_t) 210);
+
+    const FamilyBytes c = family_bytes(sites, 0, n_core, 2);
+    const FamilyBytes o = family_bytes(sites, n_core, sites.size(), 2);
+    CHECK_EQ(bytes_of(f, "loop.core_a"), c.a);
+    CHECK_EQ(bytes_of(f, "loop.core_b"), c.b);
+    CHECK_EQ(bytes_of(f, "loop.core_scale"), c.scale);
+    CHECK_EQ(bytes_of(f, "loop.coda_a"), o.a);
+    CHECK_EQ(bytes_of(f, "loop.coda_b"), o.b);
+    CHECK_EQ(bytes_of(f, "loop.coda_scale"), o.scale);
+    CHECK_EQ(bytes_of(f, "loop.entry_a"), (int64_t) (kMixerRank * 2 * kHc * 2));
+    CHECK_EQ(bytes_of(f, "loop.entry_b"), (int64_t) (kHc * kMixerRank * 2));
+    CHECK_EQ(bytes_of(f, "loop.entry_scale"), (int64_t) (1 * kHc * 4));   /* F32: a `scale` */
+    CHECK_EQ(bytes_of(f, "loop.ws_gs"), (int64_t) (1 * kHc * 2));          /* BF16: a `mul`'s `b` */
+    CHECK_EQ(bytes_of(f, "loop.wa_1mgs"), (int64_t) (1 * kHc * 2));
+    CHECK_EQ(bytes_of(f, "loop.mix_a"), (int64_t) (16 * kMixerRank * kHc * 2));
+    CHECK_EQ(bytes_of(f, "loop.mix_b"), (int64_t) (16 * kHc * kMixerRank * 2));
+    CHECK_EQ(bytes_of(f, "loop.gamma_scale"), (int64_t) (16 * 1 * kHc * 4));
+    CHECK_EQ(bytes_of(f, "loop.dk1"), (int64_t) (16 * 1 * kHc * 2));
+    CHECK_EQ(total_of(f), (int64_t) 153629440);
+
+    /* Everything else about the shape: the `a` families are rank 3 and pitched, the `b` family is
+     * [pass][one ragged block], the scales are flat, and four factors are F32 in a table that is
+     * otherwise BF16. */
+    const Factor* ca = factor_of(f, "loop.core_a");
+    REQUIRE(ca != nullptr);
+    CHECK_EQ(ca->dims.size(), (size_t) 3);
+    const Factor* gm = factor_of(f, "loop.gamma_scale");
+    REQUIRE(gm != nullptr);
+    REQUIRE_EQ(gm->dims.size(), (size_t) 3);
+    CHECK_EQ(gm->dims[1], (int64_t) 1);
+    int n_f32 = 0;
+    for (const Factor& x : f) if (x.dtype == RAD_F32) ++n_f32;
+    CHECK_EQ(n_f32, 4);       /* the four `_scale` names, and nothing else */
+}
+
+TEST(every_factor_that_is_not_a_scale_is_bf16) {
+    /* The permanent guard, and the one this table needed. The split is the kernel's, not the fold's:
+     * a factor the arch issues as a `mul`'s `b` operand beside BF16 activations has to be BF16, and
+     * only the four `_scale` names -- `lora_expand`'s `scale`, which that row reads as float -- may
+     * be F32. Getting one of these wrong is not a rounding: the row selector declines the kernel and
+     * startup stops at every T > 1. The arithmetic still sums exactly either way, which is precisely
+     * how the first version of the fold came to pack `ws_gs`, `wa_1mgs` and `dk1` as F32. */
+    for (const int t : {1, 2, 4, 8}) {
+        const std::vector<Factor>& f = fold_at(t);
+        int n_scale = 0;
+        for (const Factor& x : f) {
+            const bool scale = x.name.ends_with("_scale");
+            CHECK_EQ(x.dtype, scale ? RAD_F32 : RAD_BF16);
+            if (scale) ++n_scale;
+            int64_t n = 1;
+            for (int64_t d : x.dims) n *= d;
+            /* Every element is two or four bytes and nothing is padded or strided: the upload copies
+             * `bytes` straight into the declared extent. */
+            CHECK_EQ(x.bytes.size(), (size_t) (n * (scale ? 4 : 2)));
+        }
+        CHECK_EQ(n_scale, t == 1 ? 1 : 4);   /* at one pass only the coda's scale is packed */
+    }
+}
+
+/* ------------------------------------------------------------------ the upload's two-way check
+ *
+ * This is the part of Stage 3 the host can exercise without a card: a function from (the buffers a
+ * plugin declared, the factors the adapter packed) to either RAD_OK or the sentence the launch stops
+ * on. The fixtures are two small vectors rather than a checkpoint, so every way the two halves can
+ * disagree is one case. */
+
+loop::DeclaredFactor decl(std::string n, int dtype, int64_t bytes) {
+    loop::DeclaredFactor d;
+    d.name = std::move(n);
+    d.dtype = dtype;
+    d.bytes = bytes;
+    return d;
+}
+
+Factor fac(std::string n, int dtype, size_t bytes) {
+    Factor x;
+    x.name = std::move(n);
+    x.dtype = dtype;
+    x.dims = { (int64_t) bytes };
+    x.bytes.assign(bytes, 0);
+    return x;
+}
+
+TEST(the_packed_table_is_the_table_the_plugin_declares) {
+    /* The contract written out as a table, with every number a literal rather than the fold's own
+     * arithmetic: the shape the arch plugin declares its `loop.*` buffers at two passes, name, dtype
+     * and bytes, checked against `pack()` by the same function `Engine::loop_upload()` stops the
+     * launch on. A dtype or an extent that drifts here is a `mul` row declined on the card, and the
+     * message names the buffer. `loop.slot.0` is on the declared side only -- the one buffer no
+     * tensor carries -- and the check has to accept it. */
+    const std::vector<loop::DeclaredFactor> declared = {
+        decl("loop.entry_a",    RAD_BF16,   5242880),     /* 128 x 20480 */
+        decl("loop.entry_b",    RAD_BF16,   2621440),     /* 10240 x 128 */
+        decl("loop.entry_scale", RAD_F32,     40960),     /* 1 x 10240 */
+        decl("loop.ws_gs",      RAD_BF16,     20480),
+        decl("loop.wa_1mgs",    RAD_BF16,     20480),
+        decl("loop.mix_a",      RAD_BF16,  41943040),     /* 16 x 128 x 10240 */
+        decl("loop.mix_b",      RAD_BF16,  41943040),
+        decl("loop.gamma_scale", RAD_F32,    655360),     /* 16 x 1 x 10240, F32 */
+        decl("loop.dk1",        RAD_BF16,    327680),     /* 16 x 1 x 10240, BF16 */
+        decl("loop.core_a",     RAD_BF16,  27525120),     /* 140 x 16 x 6144, pitched */
+        decl("loop.core_b",     RAD_BF16,  11571200),     /* 1 x 16 x 361600 */
+        decl("loop.core_scale", RAD_F32,    1446400),     /* 361600 rows */
+        decl("loop.coda_a",     RAD_BF16,  13762560),     /*  70 x 16 x 6144, pitched */
+        decl("loop.coda_b",     RAD_BF16,   5785600),     /* 16 x 180800 */
+        decl("loop.coda_scale", RAD_F32,     723200),     /* 180800 rows */
+        decl("loop.slot.0",     RAD_I32,       4096),     /* constant-filled, not packed */
+    };
+    const std::vector<Factor>& f = fold_at(2);
+    std::string err;
+    const int rc = loop::check_pack_against_declared(f, declared, &err);
+    if (rc != RAD_OK)
+        ::radtest::fail(__FILE__, __LINE__, "the packed table disagrees with the declared one: " + err);
+    CHECK_EQ(total_of(f), (int64_t) 153629440);   /* the fifteen factors; the slot table is on top */
+    /* And the direction the plugin can get wrong: the same table, same extents, with `dk1` declared
+     * F32 -- which is what the fold wrongly packed at first. Same bytes, so only the dtype rule can
+     * catch it, and the message has to name the buffer and both dtypes. */
+    std::vector<loop::DeclaredFactor> wrong = declared;
+    for (loop::DeclaredFactor& d : wrong) if (d.name == "loop.dk1") d.dtype = RAD_F32;
+    std::string why;
+    CHECK_EQ(loop::check_pack_against_declared(f, wrong, &why), RAD_E_DTYPE);
+    CHECK_REFUSED(RAD_E_DTYPE, why, says({"loop.dk1", "bf16", "f32"}),
+                  "a declared dtype that is not the one the fold wrote");
+}
+
+TEST(pack_and_the_declared_buffers_agree_when_they_say_the_same_thing) {
+    const std::vector<Factor> packed = { fac("loop.entry_a", RAD_BF16, 100),
+                                        fac("loop.dk1", RAD_BF16, 64),
+                                        fac("loop.gamma_scale", RAD_F32, 64) };
+    const std::vector<loop::DeclaredFactor> declared = {
+        decl("attn.k", RAD_BF16, 4096),                 /* not this contract's business */
+        decl("loop.entry_a", RAD_BF16, 100),
+        decl("loop.dk1", RAD_BF16, 64),
+        decl("loop.gamma_scale", RAD_F32, 64),
+        decl("loop.slot.0", RAD_I32, 4096),             /* the one buffer with no source tensor */
+    };
+    std::string err;
+    CHECK_EQ(loop::check_pack_against_declared(packed, declared, &err), RAD_OK);
+    CHECK(err.empty());
+}
+
+TEST(the_two_way_check_names_a_factor_no_buffer_carries_and_a_buffer_no_factor_carries) {
+    const std::vector<Factor> packed = { fac("loop.entry_a", RAD_BF16, 100),
+                                         fac("loop.orphan", RAD_BF16, 8) };
+    const std::vector<loop::DeclaredFactor> declared = { decl("loop.entry_a", RAD_BF16, 100),
+                                                         decl("loop.missing", RAD_F32, 16) };
+    std::string err;
+    const int rc = loop::check_pack_against_declared(packed, declared, &err);
+    CHECK_REFUSED(rc, err,
+                  says({"loop.orphan", "loop.missing", "no declared buffer", "loop.slot.<N> constant"}),
+                  "a factor with no buffer and a buffer with no factor");
+    CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+}
+
+TEST(the_two_way_check_separates_a_wrong_size_from_a_wrong_dtype) {
+    std::string err;
+    const int sz = loop::check_pack_against_declared({ fac("loop.entry_a", RAD_BF16, 100) },
+                                                    { decl("loop.entry_a", RAD_BF16, 96) }, &err);
+    CHECK_EQ(sz, RAD_E_SHAPE);
+    CHECK_REFUSED(sz, err, says({"loop.entry_a", "declares 96 bytes", "packs 100"}),
+                  "a size the two sides disagree about");
+    err.clear();
+    const int rc = loop::check_pack_against_declared({ fac("loop.gamma_scale", RAD_BF16, 64) },
+                                                    { decl("loop.gamma_scale", RAD_F32, 64) }, &err);
+    CHECK_EQ(rc, RAD_E_DTYPE);
+    CHECK_REFUSED(rc, err, says({"loop.gamma_scale", "bf16", "f32"}),
+                  "a gate declared F32 and packed BF16");
+}
+
+TEST(the_slot_table_is_satisfied_by_its_constant_and_only_by_its_constant) {
+    /* `loop.slot.0` is the one declared loop buffer with no tensor behind it: the engine fills the
+     * declared extent with the I32 constant the name carries, so the check passes without a factor and
+     * refuses anything else under that name. */
+    std::string err;
+    CHECK_EQ(loop::check_pack_against_declared({}, { decl("loop.slot.0", RAD_I32, 8192) }, &err),
+             RAD_OK);
+    CHECK_EQ(loop::check_pack_against_declared({}, { decl("loop.slot.3", RAD_I32, 4) }, &err), RAD_OK);
+    err.clear();
+    int rc = loop::check_pack_against_declared({}, { decl("loop.slot.0", RAD_F32, 8192) }, &err);
+    CHECK_REFUSED(rc, err, says({"loop.slot.0", "constant 0", "f32"}), "a slot table that is not I32");
+    CHECK_EQ(rc, RAD_E_DTYPE);
+    err.clear();
+    rc = loop::check_pack_against_declared({}, { decl("loop.slot.0", RAD_I32, 6) }, &err);
+    CHECK_REFUSED(rc, err, says({"loop.slot.0", "6 bytes", "whole number of I32"}),
+                  "a slot table that is not whole elements");
+    CHECK_EQ(rc, RAD_E_SHAPE);
+    /* And the name is read exactly: a prefix match would let `loop.slot.0.extra` through as slot 0. */
+    CHECK_EQ(loop::loop_slot_constant("loop.slot.0"), 0);
+    CHECK_EQ(loop::loop_slot_constant("loop.slot.12"), 12);
+    CHECK_EQ(loop::loop_slot_constant("loop.slot."), -1);
+    CHECK_EQ(loop::loop_slot_constant("loop.slot.0x"), -1);
+    CHECK_EQ(loop::loop_slot_constant("loop.slot.0.extra"), -1);
+    CHECK_EQ(loop::loop_slot_constant("loop.entry_a"), -1);
+    /* A buffer declared inside a build scope carries that scope as a prefix, and the contract is on the
+     * `loop.` end of the name. */
+    CHECK_EQ(loop::loop_buffer_key("loop.entry_a"), std::string("loop.entry_a"));
+    CHECK_EQ(loop::loop_buffer_key("draft.loop.entry_a"), std::string("loop.entry_a"));
+    CHECK_EQ(loop::loop_buffer_key("attn.k"), std::string("attn.k"));
+    err.clear();
+    CHECK_EQ(loop::check_pack_against_declared({ fac("loop.entry_a", RAD_BF16, 8) },
+                                              { decl("draft.loop.entry_a", RAD_BF16, 8) }, &err),
+             RAD_OK);
+}
+
+TEST(a_partial_gate_family_is_refused_before_the_fold_runs) {
+    /* The loader is what refuses a gate family with a leaf missing (Stage 1); the fold is the second
+     * half of the same contract and has to refuse too, because a half-folded table is exactly the
+     * silently-wrong weights both reference implementations ship. */
+    std::vector<Spec> g = full_grammar();
+    drop_spec(&g, "core_steps.0.mixer.dkappa_rem");
+    Fixture fx = make_fixture(std::move(g), sidecar_json({}));
+    loop::Adapter ad;
+    std::string err;
+    CHECK_REFUSED(ad.load(fx.dir, 4, &err), err,
+                  says({"core_steps.0.mixer.dkappa_rem", "dkappa"}),
+                  "a mixer gate family with dkappa_rem missing");
+    /* The load refused, but it had already read the header and the data region before the mixer
+     * screen caught the missing key, so the fold runs over a catalogue that is one tensor short.
+     * It has to name that tensor and hand back nothing: five factors and a refusal is the shape of
+     * a half-folded table, and the entry family alone on the card is a wrong model, not a crash. */
+    std::vector<Factor> out;
+    const int rc = ad.pack(&out, &err);
+    CHECK_REFUSED(rc, err, says({"core_steps.0.mixer.dkappa_rem", "no such tensor"}),
+                  "a fold over the catalogue of a load that refused on a missing mixer key");
+    CHECK_EQ(out.size(), (size_t) 0);
+    /* And the fold over an adapter that never loaded anything at all: no catalogue, no bytes. */
+    loop::Adapter fresh;
+    out.push_back(Factor{});                        /* a stale vector must not survive the refusal */
+    err.clear();
+    CHECK_REFUSED(fresh.pack(&out, &err), err, says({"no data bytes"}),
+                  "a fold over an adapter that was never loaded");
+    CHECK_EQ(out.size(), (size_t) 0);
+}
+
+TEST(real_checkpoint_folds_to_the_published_families) {
+    /* Same gate as case 13: this is the published file, not something the build makes. */
+    const char* env = std::getenv("RAD_LOOP_ADAPTER_REF");
+    const std::string dir = (env && *env) ? env : "/tmp/looped-adapter-ref";
+    if (!is_file(dir + "/ckpt_final.json") || !is_file(dir + "/ckpt_final.safetensors"))
+        SKIP("real-checkpoint fold skipped: %s holds no readable ckpt_final.json / "
+             "ckpt_final.safetensors (set RAD_LOOP_ADAPTER_REF at a directory holding them)",
+             dir.c_str());
+
+    /* The site list, counted off the catalogue rather than off this file's grammar: every `lora_a` in
+     * the checkpoint is one site of its family, and the two families are separated by
+     * their prefix. 140 core sites and 70 coda ones -- 12 gated-delta-net steps of 9 leaves plus the
+     * 4 sparse-attention steps (3, 7, 11, 15) of 8, and the coda's 6 + 2 groups behind them. */
+    std::vector<Factor> out;
+    int64_t total8 = 0;
+    {
+        loop::Adapter ad;
+        std::string err;
+        REQUIRE_LOADED(ad.load(dir, /*cli_passes=*/8, &err), err, "the published checkpoint at 8 passes");
+        int core_sites = 0, coda_sites = 0;
+        for (const loop::LoopTensor& t : ad.tensors()) {
+            if (!t.name.ends_with(".lora_a")) continue;
+            if (starts_with(t.name, "core_steps.")) ++core_sites;
+            else if (starts_with(t.name, "coda.")) ++coda_sites;
+        }
+        CHECK_EQ(core_sites, 140);
+        CHECK_EQ(coda_sites, 70);
+        const int rc = ad.pack(&out, &err);
+        if (rc != RAD_OK)
+            ::radtest::fail(__FILE__, __LINE__,
+                            std::string("the published checkpoint refused to pack: ") +
+                            rad_strerror(rc) + " -- " + err);
+        total8 = total_of(out);
+    }
+    /* 209,220,352 bytes: the sum of the families at seven extra passes. */
+    CHECK_EQ(total8, (int64_t) 229446400);
+
+    std::string err;
+    loop::Adapter two;
+    REQUIRE_LOADED(two.load(dir, /*cli_passes=*/2, &err), err, "the published checkpoint at 2 passes");
+    std::vector<Factor> out2;
+    REQUIRE_EQ(two.pack(&out2, &err), RAD_OK);
+    CHECK_EQ(total_of(out2), (int64_t) 153629440);
+    CHECK_EQ(bytes_of(out2, "loop.core_a"), (int64_t) 27525120);   /* 140 * 16 * 6144 * 2 */
+    CHECK_EQ(bytes_of(out2, "loop.core_b"), (int64_t) 11571200);   /* 1 * 16 * 361600 * 2 */
+    CHECK_EQ(bytes_of(out2, "loop.core_scale"), (int64_t) 1446400); /* 361600 F32 rows */
+    CHECK_EQ(bytes_of(out2, "loop.coda_a"), (int64_t) 13762560);   /*  70 * 16 * 6144 * 2 */
+    CHECK_EQ(bytes_of(out2, "loop.coda_b"), (int64_t) 5785600);
+    CHECK_EQ(bytes_of(out2, "loop.coda_scale"), (int64_t) 723200);
+    /* The one factor whose extent is the pass count: seven slots, not eight, at T=8. */
+    const Factor* cb = factor_of(out, "loop.core_b");
+    REQUIRE(cb != nullptr);
+    REQUIRE_EQ(cb->dims.size(), (size_t) 2);
+    CHECK_EQ(cb->dims[0], (int64_t) 7);
+    CHECK_EQ(cb->dims[1], (int64_t) 5785600);
+    CHECK_EQ(cb->bytes.size(), (size_t) 80998400);
+    CHECK_EQ(bytes_of(out, "loop.dk1"), (int64_t) (16 * 7 * kHc * 2));
+    CHECK_EQ(bytes_of(out, "loop.gamma_scale"), (int64_t) (16 * 7 * kHc * 4));
+    CHECK_EQ(bytes_of(out, "loop.ws_gs"), (int64_t) (7 * kHc * 2));
+    CHECK_EQ(bytes_of(out, "loop.entry_scale"), (int64_t) (7 * kHc * 4));
 }
 
 RAD_TEST_MAIN()

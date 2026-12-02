@@ -1993,6 +1993,16 @@ int ref_table_add_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out
     return o.finish("table_add", operand, out);
 }
 
+int ref_row_rms_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    Opd o;
+    o.t(D, { M, n });                      /* x */
+    o.t((uint32_t)RAD_F32, { M });         /* s -- one f32 root-mean-square a row */
+    return o.finish("row_rms", operand, out);
+}
+
 int ref_mix_rows_shape(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = gi(p, n_p, "M", 0), n = gi(p, n_p, "n", 0), k = gi(p, n_p, "k", 0);

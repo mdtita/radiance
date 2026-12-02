@@ -49,6 +49,7 @@
 
 #include "rad_linear.h"
 #include "rad_block_glm_router.h"
+#include "rad_block_loop_lora.h"
 #include "rad_device.h"
 /* EXL3-V3 experts (exl3i records; plugin/exl3i's moe_exl3_gate_up / moe_exl3_down): the encoding, the op schemas and
  * operand positions. Header-only; one copy in the tree (no vendored twin to keep equal). */
@@ -195,6 +196,14 @@ struct MoeQ {
          * one launch (`router_sigmoid_topk_scatter`) wherever the pass fits the sort's one
          * workgroup; the separate ops otherwise. Byte-identical either way. */
         int     router_fuse = 0;
+        /* The loop adapter's per-pass router delta: `mlp.gate` carries a patch, so the logits are
+         * mutated between the router GEMM and the selection. That leaves no room for
+         * `router_gemm_topk_scatter`, which scores, selects and sorts in one launch: with this set,
+         * the fused router is not declared at all and the separate `op_router`, selection and sort
+         * run -- the same ops the step already uses above the fused router's row band, so a decode
+         * step and a prefill chunk take the same path and the patch is not silently skipped where the
+         * fused op would have won. */
+        bool    router_delta = false;
         /* Block-fp8 experts whose scale plane is f32 (format 9, dtype fp8a8f32). */
         int     expert_f32_scale = 0;
         double  route_scale = 1.0;
@@ -331,6 +340,16 @@ struct MoeQ {
         /* Serve OCP MXFP4 experts as stored rather than refusing them by name (ERNIE-5.5's W4A8
          * QAT routed experts). Set by the plugin before probe(). */
         int     allow_mxfp4  = 0;
+        /* The loop adapter's patches on the projections this block owns, its entries in this order:
+         * mlp.gate, mlp.shared_expert.gate_proj, mlp.shared_expert.up_proj,
+         * mlp.shared_expert.down_proj. The three shared ones are absent on a rank whose slice of the
+         * shared arm is empty. Empty with no `--loop-adapter`, and then this block declares and
+         * issues byte-identically to before. The factors are the family's pools and
+         * rad_block_loop_lora.h states the three-way pass rule the whole core keys on: -1 outside the
+         * looped core (the coda, whose patch applies at every height), 0 the core's first pass
+         * (nothing patched), 1..T-1 an extra pass, patched from factor block `pass - 1`. */
+        enum { kSiteGate = 0, kSiteShGate, kSiteShUp, kSiteShDown, kSites };
+        std::vector<LoopLora> loop_lora;
     };
 
     /* Only the four planes with one row per (token, slot) are a pass tall; everything else has one
@@ -601,7 +620,16 @@ struct MoeQ {
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                  const Wire& wire, const Src& src, bool fold = false, bool add_out = true,
                  int ar_in = kArNone, bool ar_out_ = false);
-    void step(RadCtx* c, const RadBatch* batch) const;
+    /* `pass` is the loop adapter's: -1 outside the looped core (the coda, which patches at every
+     * height), 0 the core's first pass (nothing patched), 1..T-1 an extra pass. It selects the
+     * factor block every patch reads; rad_block_loop_lora.h states the rule.
+     *
+     * It defaults to -1, not 0, on purpose: a caller that names nothing is outside the looped core,
+     * which is what a build without `--loop-adapter` is, and 0 means "the core's first pass" -- the
+     * one value that switches the adapter off. A step that really is the core's first pass says so.
+     * With no entries in Config::loop_lora, which is every block today, it changes nothing either
+     * way. */
+    void step(RadCtx* c, const RadBatch* batch, int pass = -1) const;
     /* A checkpoint inside the step (RadBatch::ckpt_cut): its token on the card, for the routed
      * GEMMs' `split` operand, while step() issues a step that is one pass; null otherwise. Each
      * expert's rows before the checkpoint are then a run of their own, as a step ending there
@@ -615,14 +643,14 @@ struct MoeQ {
         void (*fn)(RadCtx*, void*) = nullptr;
         void* arg = nullptr;
     };
-    void step(RadCtx* c, const RadBatch* batch, const Beside& beside) const;
+    void step(RadCtx* c, const RadBatch* batch, const Beside& beside, int pass = -1) const;
     /* The block over the first `T` rows of its buffers, for passes that need fewer rows than the
      * batch (the MTP head's history pass reads its output only at drafting rows). */
-    void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr) const;
+    void step_rows(RadCtx* c, int64_t T, const Beside* beside = nullptr, int pass = -1) const;
     /* One pass of at most `c.rows` tokens. `own_ar` false: the caller issues the pass's
      * all-reduce itself (issue_ar), as GdnQ::step describes. */
     void pass(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool own_ar = true,
-              const Beside* beside = nullptr) const;
+              const Beside* beside = nullptr, int pass = -1) const;
     /* The heat engine's handoff, after a step's last pass (step() says what it reports). */
     void route_report(RadCtx* c) const;
     bool issues_ar(int64_t T, int64_t rows) const {
@@ -637,7 +665,23 @@ struct MoeQ {
     /* Set before declare: the `overlap` issue_ar's collective is declared at, 0 for none. */
     int    ar_overlap = 0;
     rad_op op_ar_ov = 0;
-    void shared_up(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool gate_done = false) const;
+    void shared_up(RadCtx* c, int64_t T, int64_t r0, int64_t rows, bool gate_done = false,
+                   int pass = -1) const;
+    /* The loop adapter's patches on the shared arm, issued behind the GEMM each one mutates: the
+     * gate/up pair behind the fused gate_up (whose folded form writes no plane to patch, refused at
+     * declare) and the down projection behind its own GEMM. Both take the step's `pass` and apply the
+     * three-way rule themselves. */
+    void issue_gate_lora(RadCtx* c_, int64_t r0, int64_t rows, int pass) const;
+    void issue_shared_lora(RadCtx* c_, int64_t r0, int64_t rows, int pass, bool gu) const;
+    /* The projections this block patches, named for the messages that refuse an entry: declare()
+     * checks the list the plugin handed, shard_loop_lora() the slice it takes from it. */
+    inline static const char* const kSiteNames[Config::kSites] = {
+        "mlp.gate", "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj"
+    };
+    /* The rank's slice of those entries, from this block's own declared extents. Declare-time only,
+     * and a no-op at --tp 1. */
+    int shard_loop_lora(int l);
 };
 
 inline int MoeQ::format_of(const RadEncoding& e) {
@@ -823,6 +867,51 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                          src.shared)) return RAD_E_INVAL;
     const bool shared = c.n_ff_shared > 0 && (src.shared || src.shared_mlp_gate);
     if (shared && c.shared_ungated && src.shared_gate) return RAD_E_INVAL;
+    /* The loop adapter's entries. `mlp.gate` is the router's delta and always this block's; the
+     * three shared ones need a shared arm to patch, and a rank whose slice of it is empty carries
+     * none. The order is the contract the patch issues by: a projection's entries take its columns in
+     * order, so a reordered list patches one projection with another's factors. */
+    if (!loop_lora_sites_ok("expert mixture", l, c.loop_lora.data(), c.loop_lora.size(),
+                            Config::kSites, kSiteNames, false))
+        return RAD_E_INVAL;
+    {
+        bool want_shared = false;
+        for (const LoopLora& p : c.loop_lora) if (p.site != Config::kSiteGate) want_shared = true;
+        if (want_shared && !shared) {
+            fprintf(stderr, "radiance: layer %d carries loop-adapter entries for a shared expert and "
+                            "declares none: the shared arm's projections cannot be patched where "
+                            "there is no shared arm\n", l);
+            return RAD_E_INVAL;
+        }
+        /* And each projection's entries cover the columns it names -- the container's, since that is
+         * what the list carries. `mlp.gate` and the down projection's output are replicated widths the
+         * config states exactly, so they are checked for equality. The shared arm's two row-sharded
+         * sites are checked for a whole multiple of this rank's slice instead: the config states only
+         * the rank's width (Config::n_ff_shared, a division of the container's at world > 1, or the
+         * `shared_lo`/`shared_hi` slice), so the list can legitimately arrive at either width, and
+         * shard_loop_lora below takes this rank's slice out of whichever it is. Too few columns, or a
+         * count that is not a whole slice, is refused: a short list leaves channels no pass patches. */
+        int64_t sum[Config::kSites] = { 0, 0, 0, 0 };
+        for (const LoopLora& p : c.loop_lora) sum[p.site] += p.n_len;
+        const int64_t want[Config::kSites] = { c.n_expert_all, c.n_ff_shared, c.n_ff_shared,
+                                               g.n_embd };
+        for (int si = 0; si < Config::kSites && !c.loop_lora.empty(); ++si) {
+            if (si && !sum[si]) continue;               /* a shared site may be absent */
+            if ((si == Config::kSiteShGate || si == Config::kSiteShUp) && c.n_ff_shared > 0 &&
+                sum[si] >= c.n_ff_shared && sum[si] % c.n_ff_shared == 0)
+                continue;
+            if (sum[si] == want[si]) continue;
+            fprintf(stderr, "radiance: layer %d's loop adapter covers %lld of the %lld columns of %s "
+                            "this rank holds; a projection's entries have to cover them exactly, in "
+                            "order\n", l, (long long)sum[si], (long long)want[si], kSiteNames[si]);
+            return RAD_E_INVAL;
+        }
+    }
+    /* Now this rank's slice of them, from the extents this block declares its weights at. The check
+     * above ran on the numbers the plugin handed -- the container's, which is what the packer laid the
+     * pools out at -- and this one narrows afterwards, the way rad_block_attn_gated_q.h:239-242 does
+     * for the four `self_attn` sites. See its definition for what moves at --tp 2 here. */
+    if (!c.loop_lora.empty()) RAD_ARCH_TRY(shard_loop_lora(l));
     if (c.shared_one_external && (!shared || !c.shared_ungated || !w.sgate || g.world != 1))
         return RAD_E_INVAL;
     if (c.shared_fp32_combine && (!shared || !w.moe || std::strcmp(g.dtype, "bf16"))) {
@@ -1119,6 +1208,25 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_topk_scatter = rw(b, rad_decl_op(b, "router_topk_scatter", ps, 7 + n_prot,
                                             RAD_NOWEIGHTS),
                              {w.logits}, {w.ids, w.ew, w.sorted, w.eoff, w.ecnt});
+    }
+
+    /* The loop adapter's patch on the router, declared between the GEMM that writes `w.logits` and
+     * the selection that reads it. The arena bounds a buffer by the ops declaring a use of it, so a
+     * pair declared further down would sit outside `w.logits`'s span and be refused at issue. The
+     * router reads the bf16 plane (`{w.h.x}` in its own declare), so its factors are unrotated: a
+     * pre-rotated `a` would contract a basis this GEMM never saw. */
+    for (LoopLora& p : c.loop_lora) {
+        if (p.site != Config::kSiteGate) continue;
+        if (p.rotated) {
+            fprintf(stderr, "radiance: layer %d's mlp.gate is marked rotated, but the router reads the "
+                            "bf16 plane, not int8 codes in the fwht128 basis: the packer has to store "
+                            "this site's factors unrotated\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        p.y = w.logits;
+        p.x_read = w.h.x;               /* what op_router read, and what issue_gate_lora issues */
+        p.xs_read = RAD_BUF_NONE;       /* the router reads the bf16 plane, so it has no scale */
+        RAD_ARCH_TRY(declare_loop_lora(b, &p, nm.f("blk.%d.mlp.gate", l), "bf16"));
     }
 
     /* Exactly one of a per-expert prefix, fused stacked gate_up, or separate stacked gate/up. */
@@ -1793,6 +1901,33 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                         w.h, w.sgu, c.rows,
                                         { c.n_ff_shared, c.n_ff_shared },
                                         c.shared_lo, c.shared_hi));
+        /* The shared expert's gate and up projections: one entry each, because the two are one fused
+         * [gate|up] GEMM and each entry covers one half of the plane it writes. Declared here,
+         * between that GEMM and `gq_sh` below, which reads `w.sgu`. */
+        {
+            const char* adt = loop_lora_act_dtype(sh_gate_up);
+            if (!adt) {
+                fprintf(stderr, "radiance: layer %d's shared expert reads its gate_up activation in "
+                                "two dtypes at once, so this layer cannot carry a loop adapter\n", l);
+                return RAD_E_UNSUPPORTED;
+            }
+            rad_buf share = RAD_BUF_NONE;
+            for (LoopLora& p : c.loop_lora) {
+                if (p.site != Config::kSiteShGate && p.site != Config::kSiteShUp) continue;
+                if (share && !p.t) p.t = share;
+                p.y = w.sgu;
+                {   /* The plane the gate_up GEMM contracted, and which issue_shared_lora issues:
+                     * codes for an fp8 or int8 trunk, and only for a bf16 one the float stream the
+                     * expand also writes -- which is the case that leaves x_read == y. */
+                    const LoopLoraActPlane pl = loop_lora_act_plane(sh_gate_up, w.h, p.t_rows);
+                    p.x_read = pl.x; p.xs_read = pl.xs;
+                }
+                RAD_ARCH_TRY(declare_loop_lora(b, &p,
+                                nm.f("blk.%d.mlp.shared_expert.%s", l,
+                                     p.site == Config::kSiteShGate ? "gate_proj" : "up_proj"), adt));
+                share = p.t;
+            }
+        }
         /* An int8 down projection fed the int8 pair reads no bf16 plane, so none is written. */
         gq_sh.fuse_clamped = c.swiglu_quant != 0;
         RAD_ARCH_TRY(gq_sh.declare(b, g, w.sgu, w.sff, c.n_ff_shared, c.situ ? "situ" : "silu",
@@ -1814,6 +1949,33 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                      { shared_down },
                                      w.sff, w.sout, c.rows, {},
                                      c.shared_lo, c.shared_hi));
+        /* The shared expert's down projection, between its GEMM and the combine that reads `w.sout`.
+         * Its K is the shared hidden width the projection in front of it sharded, so this is the site
+         * whose factor needs a pitch, which rad_block_loop_lora.h refuses to issue without one. */
+        {
+            const char* adt = loop_lora_act_dtype(sh_down);
+            if (!adt) {
+                fprintf(stderr, "radiance: layer %d's shared expert reads its down activation in two "
+                                "dtypes at once, so this layer cannot carry a loop adapter\n", l);
+                return RAD_E_UNSUPPORTED;
+            }
+            rad_buf share = RAD_BUF_NONE;
+            for (LoopLora& p : c.loop_lora) {
+                if (p.site != Config::kSiteShDown) continue;
+                if (share && !p.t) p.t = share;
+                p.y = w.sout;
+                {   /* The down projection contracts the shared expert's hidden width as its GEMM
+                     * left it, in `w.sff`'s codes -- not `w.sout`, which is the output this patch
+                     * adds itself to. Declaring only `y` would let the plan recycle those codes
+                     * between the SwiGLU quantiser and this contraction. */
+                    const LoopLoraActPlane pl = loop_lora_act_plane(sh_down, w.sff, p.t_rows);
+                    p.x_read = pl.x; p.xs_read = pl.xs;
+                }
+                RAD_ARCH_TRY(declare_loop_lora(b, &p,
+                                nm.f("blk.%d.mlp.shared_expert.down_proj", l), adt));
+                share = p.t;
+            }
+        }
         /* The shared gate, replicated like the router so every rank computes the same gate. One
          * output column: the skinny GEMM kernel clamps its N tile rather than masking, so N = 1 is
          * legal. An ungated arm (shared_ungated) fills the gate with 1 instead. */
@@ -1858,8 +2020,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * `w.sgate` from sharing (rad_buf_concurrent); otherwise the fused gate is refused.
      *
      * The parameter list, weights and write set are conditional, so each is an array cut to
-     * length. */
-    if (op_topk_scatter && !c.shared_ungated && rad_op_declared(b, "router_gemm_topk_scatter")) {
+     * length.
+     *
+     * Not with `router_delta`: the loop adapter patches the logits between this GEMM and the
+     * selection, and this op leaves no such seam. The separate ops, which the step already runs above
+     * the fused router's row band, serve instead. */
+    if (!c.router_delta && op_topk_scatter && !c.shared_ungated &&
+        rad_op_declared(b, "router_gemm_topk_scatter")) {
         router_fused_rows = topk_scatter_rows < kMoeRouterFusedRows ? topk_scatter_rows
                                                                     : kMoeRouterFusedRows;
         const bool gate = op_sgate != 0;
@@ -1886,6 +2053,44 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             rad_op_writes(b, op_router_fused, wr, gate ? 7 : 6);
         }
         router_fused_gate = op_router_fused && gate;
+    }
+    /* The fused router scores, selects and sorts in one launch: a patch on the logits would land
+     * after the choice was made, so the seam has to exist before the site can be used. With
+     * `router_delta` the op is not declared at all and the separate ops, which do leave the seam,
+     * run; without it the fused op would win every pass under its row band and lose the rest. */
+    if (!c.loop_lora.empty() && op_router_fused) {
+        fprintf(stderr, "radiance: layer %d patches mlp.gate and declares router_gemm_topk_scatter, "
+                        "which selects inside the launch that scores: set Config::router_delta so the "
+                        "separate router, selection and sort run\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (!c.loop_lora.empty() && op_sigmoid_scatter) {
+        bool gate_site = false;
+        for (const LoopLora& p : c.loop_lora) if (p.site == Config::kSiteGate) gate_site = true;
+        if (gate_site) {
+            fprintf(stderr, "radiance: layer %d patches mlp.gate and declares "
+                            "router_sigmoid_topk_scatter, whose launch reads the logits the router "
+                            "scored: there is no seam to patch in\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    if (!c.loop_lora.empty() && c.ext_router) {
+        fprintf(stderr, "radiance: layer %d patches mlp.gate but the caller routes it: there is no "
+                        "router GEMM here to patch after\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
+    /* The folded gate_up writes the quantised product and leaves `w.sgu` unwritten, so the gate and
+     * up patches would have nothing to patch: the same op is refused at issue for the same reason. */
+    if (!c.loop_lora.empty() && op_sh_gated) {
+        bool folded = false;
+        for (const LoopLora& p : c.loop_lora)
+            if (p.site == Config::kSiteShGate || p.site == Config::kSiteShUp) folded = true;
+        if (folded) {
+            fprintf(stderr, "radiance: layer %d patches the shared expert's gate and up projections, "
+                            "whose GEMM folded SwiGLU and the quantiser into its epilogue and writes "
+                            "no `w.sgu` plane: the folded form has to be refused for that to work\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
     }
 
     /* GLM's selection and the sort as one op, plus the ungated shared arm's gate fill. Declared
@@ -2104,7 +2309,7 @@ inline void MoeQ::issue_exl3i(RadCtx* c_, rad_op op_h, int op, int64_t rows, Rad
 /* The shared arm's first stage: its one-column gate and its gate_up over the normed input. Its
  * buffers are step-tall, so the pass offset applies as in an MlpQ slice. */
 inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
-                              bool gate_done) const {
+                              bool gate_done, int pass) const {
     /* `gate_done`: the fused router already wrote this pass's gate. A separate FP32 combine
      * reads no ones plane. At TP1 an ungated folded gather does, unless the caller prepared the
      * whole step's ones plane once (shared_one_external). */
@@ -2121,8 +2326,130 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
                     RAD_W(sh_gate_up.ws), brow_slice(w.sff.cq(), r0, rows, c.n_ff_shared),
                     brow_slice(w.sff.cs(), r0, rows, c.n_ff_shared / RAD_SCALE_GROUP),
                     gq_sh.want_x ? brow_slice(w.sff.x, r0, rows, c.n_ff_shared) : RAD_NONE);
-    else
+    else {
         sh_gate_up.step(c_, w.h, w.sgu, T, r0, rows);
+        /* The gate and up patches, over the [gate|up] plane that GEMM just wrote and before `gq_sh`
+         * reads it. Only here: the folded form above writes the quantised product and no such plane
+         * (declare refuses the sites when it resolved, so this is the only path they can take). */
+        issue_shared_lora(c_, r0, rows, pass, true);
+    }
+}
+
+/* The rank's slice of the entries the plugin handed: `n_lo` and `n_len` for a row split, `k_lo` and
+ * `k_len` for a column one, every offset inside the container's numbering the family's pool is packed
+ * at. At --tp 1 every extent this block declares already is the container's, so both offsets stay 0,
+ * both lengths stay full and the list comes back unchanged.
+ *
+ * With this checkpoint's site table nothing moves at --tp 2 either, and the reason is worth writing
+ * down rather than assuming: the router's N is the replicated expert count (the logits buffer is
+ * [T, n_expert_all] on every rank), and the plugin divides the shared expert's width by the world
+ * (arch/qwen4exp_fp8/qwen4exp_fp8.cpp:545-567) BEFORE it builds the site table (:905-908), so the
+ * three shared entries reach this block already at the rank's width and every branch below takes the
+ * untouched path. Which sites change at --tp 2 is then: the delta net's all five (a, b, z by a column
+ * offset of their head group, qkv by splitting into three runs, out_proj by `k_lo`), the attention's
+ * four (q|gate, k, v by `n_lo`, o_proj by `k_lo`), and the expert mixture's none. What this block
+ * cannot see is the other half of that agreement: if the adapter file stores the shared arm's factors
+ * at the container's width while the site table names the rank's, the pool is packed wide and every
+ * rank reads the same first `n_ff_shared` rows of it. That is a question for the file and the packer,
+ * and it belongs in the Gate 3 checks, not in a clamp here.
+ *
+ * Where an entry does arrive wider than this rank's width, the shared arm's offset in model numbering
+ * is `shared_lo` when its width does not halve into whole scale blocks, and rank times width for an
+ * even split. */
+inline int MoeQ::shard_loop_lora(int l) {
+    const int64_t sh_lo = c.shared_hi > 0 ? c.shared_lo : (int64_t)g.rank * c.n_ff_shared;
+    for (LoopLora& e : c.loop_lora) {
+        e.n_lo  = 0;
+        e.k_lo  = 0;
+        e.n_len = e.N;                       /* the container's, until this rank's slice narrows it */
+        e.k_len = e.K;
+        e.expand_only = false;               /* every site here is one contiguous run */
+        switch (e.site) {
+        case Config::kSiteGate:              /* the router scores every expert on every rank */
+            if (e.N > c.n_expert_all) {
+                e.n_len = c.n_expert_all;
+                e.n_lo  = (int64_t)g.rank * e.n_len;
+            }
+            break;
+        case Config::kSiteShGate:
+        case Config::kSiteShUp:
+            if (e.N > c.n_ff_shared) { e.n_len = c.n_ff_shared; e.n_lo = sh_lo; }
+            break;
+        case Config::kSiteShDown:            /* the down projection contracts the feed-forward width */
+            if (e.K > c.n_ff_shared) { e.k_len = c.n_ff_shared; e.k_lo = sh_lo; }
+            break;
+        default:
+            break;
+        }
+        /* The pitch bound: k_lo + k_len stays inside the container's K, which the plugin has already
+         * bounded by the family's padded pitch. Refused, never clamped: a clamped site contracts its
+         * neighbour's factors and prints nothing. */
+        if (e.k_lo + e.k_len > e.K || e.n_lo + e.n_len > e.N) {
+            fprintf(stderr, "radiance: layer %d's loop adapter takes columns [%lld, %lld) of %s's K "
+                            "%lld with this rank's %lld, which does not fit the container: the shard "
+                            "and the packed factor disagree, so the site is not patchable\n", l,
+                    (long long)e.k_lo, (long long)(e.k_lo + e.k_len), kSiteNames[e.site],
+                    (long long)e.K, (long long)c.n_ff_shared);
+            return RAD_E_INVAL;
+        }
+    }
+    /* The coverage again, this time on the widths this rank holds: a slice that leaves a projection
+     * short patches some channels and not others, which no run reports. */
+    int64_t sum[Config::kSites] = { 0, 0, 0, 0 };
+    for (const LoopLora& p : c.loop_lora) sum[p.site] += p.n_len;
+    const int64_t local[Config::kSites] = { c.n_expert_all, c.n_ff_shared, c.n_ff_shared, g.n_embd };
+    for (int si = 0; si < Config::kSites; ++si) {
+        if (si && !sum[si]) continue;               /* a shared site may be absent */
+        if (sum[si] == local[si]) continue;
+        fprintf(stderr, "radiance: layer %d's loop adapter covers %lld of the %lld columns of %s this "
+                        "rank holds after taking its slice; the entries have to cover them exactly\n",
+                l, (long long)sum[si], (long long)local[si], kSiteNames[si]);
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
+/* The loop adapter's patch on the router, over the logits the router GEMM wrote and before the
+ * selection reads them: the whole point of the delta is that which experts a token goes to changes
+ * with the pass, and that decision is made here. */
+inline void MoeQ::issue_gate_lora(RadCtx* c_, int64_t r0, int64_t rows, int pass) const {
+    if (c.loop_lora.empty() || pass == 0 || rows <= 0) return;
+    const int slot = pass > 0 ? pass - 1 : 0;
+    const RadOperand x = brow_slice(w.h.x, r0, rows, g.n_embd);   /* what op_router read */
+    for (const LoopLora& p : c.loop_lora) {
+        if (p.site != Config::kSiteGate) continue;
+        issue_loop_lora(c_, &p, (int)rows, r0, x, RAD_NONE,
+                        brow_slice(w.logits, r0, rows, c.n_expert_all), slot);
+    }
+}
+
+/* The shared arm's patches: `gu` for the [gate|up] plane, whose two entries are the plane's two
+ * halves, else the down projection's output. Each takes the activation its own GEMM read, so the
+ * patch contracts the codes the contraction contracted. */
+inline void MoeQ::issue_shared_lora(RadCtx* c_, int64_t r0, int64_t rows, int pass, bool gu) const {
+    if (c.loop_lora.empty() || pass == 0 || rows <= 0) return;
+    const int slot = pass > 0 ? pass - 1 : 0;
+    if (!gu) {
+        RadOperand x{}, xs{};
+        loop_lora_act(g, sh_down, w.sff, r0, rows, &x, &xs);
+        for (const LoopLora& p : c.loop_lora) {
+            if (p.site != Config::kSiteShDown) continue;
+            issue_loop_lora(c_, &p, (int)rows, r0, x, xs,
+                            brow_slice(w.sout, r0, rows, g.n_embd), slot);
+        }
+        return;
+    }
+    RadOperand x{}, xs{};
+    loop_lora_act(g, sh_gate_up, w.h, r0, rows, &x, &xs);
+    int64_t col[2] = { 0, c.n_ff_shared };   /* each half accumulates its own entries, whatever order
+                                              * the list hands them in: the site names the half */
+    for (const LoopLora& p : c.loop_lora) {
+        if (p.site != Config::kSiteShGate && p.site != Config::kSiteShUp) continue;
+        int64_t& at = p.site == Config::kSiteShGate ? col[0] : col[1];
+        issue_loop_lora(c_, &p, (int)rows, r0, x, xs,
+                        bcol_at(w.sgu, r0, 2 * c.n_ff_shared, at, p.n_len, rows), slot);
+        at += p.n_len;
+    }
 }
 
 /* One pass of at most `c.rows` tokens. Every op is per row (norm and quantiser within a row,
@@ -2132,7 +2459,7 @@ inline void MoeQ::shared_up(RadCtx* c_, int64_t T, int64_t r0, int64_t rows,
  * The expert buffers are addressed from zero, not `r0`: they are a pass tall and `sorted_tok` is
  * pass-relative. Only step-tall operands (residual stream, normed input) carry the offset. */
 inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own_ar,
-                          const Beside* beside) const {
+                          const Beside* beside, int pass) const {
     /* `ne` is this rank's expert count, `ne_all` the model's: logits and top-k are model-wide,
      * everything after the scatter is this rank's slice. */
     const int64_t ne = c.n_expert, ne_all = c.n_expert_all, k = c.top_k;
@@ -2165,7 +2492,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
                                              : brows(w.ecnt, ne);
     /* The fused router when it resolved and the pass fits: router, topk + scatter and (with
      * `router_fused_gate`) the shared gate in one launch. Otherwise the separate ops. */
-    const bool rfused = op_router_fused && rows <= router_fused_rows;
+    const bool rfused = !c.router_delta && op_router_fused && rows <= router_fused_rows;
     const bool sfused = op_sigmoid_scatter && rows <= sigmoid_scatter_rows;
     if (sfused) {
         glm_router.project(c_, r0, rows, r0);
@@ -2192,6 +2519,12 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     else
         RAD_ISSUE_N(c_, op_router, rows, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_W(w_router),
                     brow_slice(w.logits, r0, rows, ne_all));
+    /* The loop adapter's patch on the router, between the logits and the selection that reads them.
+     * Not on a fused router's rows: it scored, selected and sorted in one launch (declare refuses the
+     * site unless `router_delta` took that op away). Not on a fused sigmoid scatter's either: that
+     * launch reads the logits the router scored, so the seam is gone there too -- declare refuses the
+     * pairing, and this is the same rule at issue. */
+    if (!rfused && !sfused) issue_gate_lora(c_, r0, rows, pass);
     /* topk + scatter fused, or the pair. In the fused op `w.ids` is an output. */
     if (rfused || sfused) {
         /* the fused router wrote all five */
@@ -2235,7 +2568,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const RadOperand sp = split_on ? praw(split_tok, RAD_I32, 1) : RAD_NONE;
     if (sh_first)
         shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate), pass);
     /* Apply the previous layer's prefetch prediction: substitute the copied experts into the
      * tables. */
     (void)rad_expert_prefetch_step(c_, layer);
@@ -2271,7 +2604,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     }
     if (shared && !sh_first)
         shared_up(c_, T, r0, rows,
-                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
+                  (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate), pass);
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
     if (!c.expert_exl3i) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);   /* EXL3-V3: inside gate_up */
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
@@ -2287,7 +2620,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
      * excluded from sharing (declare), so the order is free. Qwen3.8-Flash-Next at tp 2 with
      * coupling, chain 1 / 2 / 3 (two / three / four rows): -0.28% / -0.21% / -0.25% a step. */
     const bool sh_dn_first = shared && T >= sh_down_first_lo && T <= sh_down_first_hi;
-    if (sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (sh_dn_first) {
+        sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+        issue_shared_lora(c_, r0, rows, pass, false);
+    }
     if (c.expert_exl3i)
         issue_exl3i(c_, op_dn, EXL3I_MOE_DOWN, rows, brows(b_xih, rows * k), brows(w.edn, rows * k));
     else if (act_bf16())
@@ -2329,7 +2665,10 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         RAD_ISSUE_N(c_, op_pdn, rows, brows(pff.x, rows * k), RAD_WTAB(w_pdn[0], np),
                     brows(w.sorted, rows * k), poff, brows(w.edn, rows * k));
     }
-    if (shared && !sh_dn_first) sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+    if (shared && !sh_dn_first) {
+        sh_down.step(c_, w.sff, w.sout, T, r0, rows);
+        issue_shared_lora(c_, r0, rows, pass, false);
+    }
     /* The calibration tap reads the GEMMs' operands and writes nothing they touch, so it does not
      * change the model's output. */
     if (op_gram_gu && !calib_done) {
@@ -2449,7 +2788,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, int64_t slots) const {
     calib_dne.add(staging);
 }
 
-inline void MoeQ::step(RadCtx* c_, const RadBatch* batch) const {
+inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, int pass) const {
     vl_mask_ = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
     const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
@@ -2460,7 +2799,7 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch) const {
         for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
             const int64_t b = ck > a ? ck : T;
             for (int64_t r0 = a; r0 < b; r0 += c.rows)
-                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows);
+                this->pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows, true, nullptr, pass);
         }
         route_report(c_);
         return;
@@ -2468,19 +2807,19 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch) const {
     /* One pass over the whole step: `split` gives the rows before the checkpoint runs of their
      * own (split_tok). */
     split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
-    step_rows(c_, T);
+    step_rows(c_, T, nullptr, pass);
     split_tok = nullptr;
 }
 
-inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) const {
+inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside, int pass) const {
     vl_mask_ = batch->vl_mask;
-    step_rows(c_, batch->n_tok, &beside);
+    step_rows(c_, batch->n_tok, &beside, pass);
 }
 
-inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside) const {
+inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, int pass) const {
     for (int64_t r0 = 0; r0 < T; r0 += c.rows) {
         const int64_t n = (T - r0 < c.rows) ? (T - r0) : c.rows;
-        pass(c_, T, r0, n, true, beside);
+        this->pass(c_, T, r0, n, true, beside, pass);
     }
     route_report(c_);
 }

@@ -35,9 +35,11 @@
 #define RAD_BLOCK_GDN_Q_H
 
 #include "rad_linear.h"
+#include "rad_block_loop_lora.h"
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace rad {
 namespace arch {
@@ -64,6 +66,16 @@ struct GdnQ {
         int64_t k_first = -1, v_first = -1;
         int64_t n_head_k_all = 0, n_head_v_all = 0;
         bool    uneven() const { return k_first >= 0; }
+
+        /* The loop adapter's patches on the projections this block owns, its entries in this order:
+         * linear_attn.in_proj_a, .in_proj_b, .in_proj_qkv, .in_proj_z, .linear_attn.out_proj. One
+         * entry per run of columns this rank holds, so [q|k|v] -- three head groups, sharded
+         * separately -- is up to three adjacent entries under kSiteQkv. Empty with no
+         * `--loop-adapter`, and then this block declares and issues byte-identically to before. The
+         * factors are the family's pools; an entry names its offsets in them, and
+         * rad_block_loop_lora.h states the three-way pass rule the whole core keys on. */
+        enum { kSiteA = 0, kSiteB, kSiteQkv, kSiteZ, kSiteOut, kSites };
+        std::vector<LoopLora> loop_lora;
 
         int64_t k_dim()    const { return n_head_k * head_k; }
         int64_t v_dim()    const { return n_head_v * head_v; }
@@ -161,8 +173,34 @@ struct GdnQ {
     /* `own_ar` false: the caller issues this step's all-reduce itself, a row slice at a time
      * (issue_ar), to overlap it with other work (a pipelined prefill). Only on a block without a
      * trailing add, which would read the delta before the reduction. */
+    /* `pass` is the loop adapter's, and this block is one of the looped core's: -1 outside the core
+     * (the coda, whose caches have one window), 0 the core's first pass, 1..T-1 the extra passes.
+     * It selects the state and convolution window every pass keeps for itself, and it decides
+     * whether the projections get their loop-adapter patch -- rad_block_loop_lora.h gives the rule.
+     *
+     * It defaults to -1, not 0, on purpose: the callers that name nothing are the ones outside the
+     * looped core, which is what a build without `--loop-adapter` is, and 0 would mean "the core's
+     * first pass" to them -- the one value that switches the adapter off. A step that really is the
+     * core's first pass says so. With no entries in Config::loop_lora, which is every block today,
+     * the value changes nothing either way. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
-              ArPieces* pieces = nullptr) const;
+              ArPieces* pieces = nullptr, int pass = -1) const;
+    /* The loop adapter's patches, issued after the GEMM that wrote their output and before the op
+     * that reads it. They take the step's `pass` and apply the three-way rule themselves
+     * (rad_block_loop_lora.h): nothing on pass 0, factor block `pass - 1` above it, block 0 outside
+     * the core. Nothing at all when the block carries no entries. */
+    /* The projections this block patches, named for the messages that refuse an entry: declare()
+     * checks the list the plugin handed, shard_loop_lora() the slice it takes from it. */
+    inline static const char* const kSiteNames[Config::kSites] = {
+        "linear_attn.in_proj_a", "linear_attn.in_proj_b", "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z", "linear_attn.out_proj"
+    };
+    /* The rank's slice of the entries the plugin handed, filled from this block's own declared
+     * extents, and the split of `in_proj_lora`'s q|k|v into the runs this rank holds. Declare-time
+     * only, and a no-op at --tp 1. See the definition for the two rules it follows. */
+    int shard_loop_lora(int l);
+    void issue_in_lora(RadCtx* c, int64_t r0, int64_t n, int pass) const;
+    void issue_out_lora(RadCtx* c, int64_t r0, int64_t n, int pass) const;
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
@@ -206,9 +244,41 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                         "implements silu and sigmoid and nothing else\n", cfg.act ? cfg.act : "(null)");
         return RAD_E_INVAL;
     }
+    /* The loop adapter's entries, if this layer has any: every projection named once at least, in
+     * the order they are patched. A reordered list would patch one projection with another's
+     * factors, and a missing one would run base weights on the passes meant to patch it, so both
+     * are refused rather than quietly wrong. */
+    if (!loop_lora_sites_ok("delta net", l, cfg.loop_lora.data(), cfg.loop_lora.size(),
+                            Config::kSites, kSiteNames))
+        return RAD_E_INVAL;
+
     const int64_t v_dim    = cfg.v_dim();
     const int64_t conv_dim = cfg.conv_dim();
     const int64_t ab_dim   = cfg.ab_dim();
+
+    /* The entries have to cover the projection they name, and they have to do it in the container's
+     * numbering: what the plugin hands over is the site's full, unsharded extent (its `loop_site`
+     * copies the site table's `K` and `N` and says so), and this rank's slice of it is filled by
+     * shard_loop_lora below, from the extents this block declares its weights at. The check runs on
+     * the numbers that were handed over, before any narrowing, because that is what the packer laid
+     * the pools out at: narrowing first would let a short list pass by coincidence. */
+    if (!cfg.loop_lora.empty()) {
+        const int64_t k_all = (cfg.n_head_k_all > 0 ? cfg.n_head_k_all : cfg.n_head_k) * cfg.head_k;
+        const int64_t v_all = (cfg.n_head_v_all > 0 ? cfg.n_head_v_all : cfg.n_head_v) * cfg.head_v;
+        const int64_t hv_all = cfg.n_head_v_all > 0 ? cfg.n_head_v_all : cfg.n_head_v;
+        int64_t sum[Config::kSites] = { 0, 0, 0, 0, 0 };
+        for (const LoopLora& p : cfg.loop_lora) sum[p.site] += p.n_len;
+        const int64_t want[Config::kSites] = { hv_all, hv_all, 2 * k_all + v_all, v_all, g.n_embd };
+        for (int s = 0; s < Config::kSites; ++s) {
+            if (sum[s] == want[s]) continue;
+            fprintf(stderr, "radiance: layer %d's loop adapter covers %lld of the %lld columns the "
+                            "container holds for %s; a projection's entries have to cover them "
+                            "exactly, in order\n", l, (long long)sum[s], (long long)want[s],
+                            kSiteNames[s]);
+            return RAD_E_INVAL;
+        }
+        RAD_ARCH_TRY(shard_loop_lora(l));
+    }
 
     /* `s.norm == nullptr`: the architecture prepares the input (a gated-residual model's
      * rad_block_hc.h `hc_read`), so `wire.h` is already normed and quantised and no norm weight is
@@ -296,6 +366,53 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     if (ab_lane) {
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.h.x));
         RAD_ARCH_TRY(rad_buf_concurrent(b, w.ab));
+    }
+
+    /* The loop adapter's patches on the four input projections, declared between the two GEMMs that
+     * write their outputs (`in` -> `w.in.x`, `op_ab` -> `w.ab`) and the first op that reads either
+     * (`op_conv_prep` below): an op that touches a buffer outside the span of the ops declaring a
+     * use of it is refused at issue, so a pair appended at the end of declare() would be outside
+     * `w.in.x`'s span, and this is also where the patch actually happens.
+     *
+     * Every entry re-arms `y` with this layer's buffer: a plugin that hands one Config to the whole
+     * looped core would otherwise carry layer 16's handle into layer 17. `t` is the exception -- a
+     * run's shrink writes [rows][rank] whole and its expand reads it whole, whatever columns the run
+     * covers, so the entries of one projection share the scratch the first of them declared. */
+    const char* in_adt = cfg.loop_lora.empty() ? "bf16" : loop_lora_act_dtype(in);
+    if (!cfg.loop_lora.empty() && !in_adt) {
+        fprintf(stderr, "radiance: layer %d's delta net input projection reads its activation in two "
+                        "dtypes at once (int8 codes above a row split, bf16 below): one shrink has "
+                        "one dtype, so this layer cannot carry a loop adapter\n", l);
+        return RAD_E_UNSUPPORTED;
+    }
+    for (int si = 0; si < Config::kSites; ++si) {
+        if (si == Config::kSiteOut) continue;
+        rad_buf share = RAD_BUF_NONE;
+        for (LoopLora& p : cfg.loop_lora) {
+            if (p.site != si) continue;
+            const bool ab_site = si == Config::kSiteA || si == Config::kSiteB;
+            if (ab_site && p.rotated) {
+                fprintf(stderr, "radiance: layer %d's %s is marked rotated, but that projection reads "
+                                "the bf16 plane (`{w.h.x}` above), not int8 codes in the fwht128 "
+                                "basis: the packer has to store this site's factors unrotated\n",
+                        l, kSiteNames[si]);
+                return RAD_E_UNSUPPORTED;
+            }
+            if (share && !p.t) p.t = share;
+            p.y = ab_site ? w.ab : w.in.x;
+            /* The activation this site's shrink will read, named as a buffer so the plan knows this
+             * contraction is coming for it. The a|b GEMM reads the bf16 plane; the qkv and z columns
+             * are contracted from whatever plane `in` reads, which is codes, not `w.in.x`'s own
+             * stream. See issue_in_lora, which issues exactly this pair. */
+            if (ab_site) { p.x_read = w.h.x; p.xs_read = RAD_BUF_NONE; }
+            else {
+                const LoopLoraActPlane pl = loop_lora_act_plane(in, w.h, p.t_rows);
+                p.x_read = pl.x; p.xs_read = pl.xs;
+            }
+            RAD_ARCH_TRY(declare_loop_lora(b, &p, nm.f("blk.%d.%s", l, kSiteNames[si]),
+                                           ab_site ? "bf16" : in_adt));
+            share = p.t;
+        }
     }
 
     /* ---- the chunked path. As in the bf16 block, except `a` and `b_gate` are views of `ab`. */
@@ -413,6 +530,38 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                              cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
                              cfg.uneven() ? cfg.v_first * cfg.head_v + v_dim : 0));
 
+    /* The output projection's patch, declared where its GEMM's output exists: `out` writes `w.h.x`,
+     * whose declared readers are the all-reduce and the residual add below, so that is the span the
+     * patch has to sit in. This is the one site here whose K is split -- it contracts the value-head
+     * dimension the projection in front of it sharded across the ranks -- so it is the one whose
+     * factor needs a pitch, which rad_block_loop_lora.h refuses to issue without one. */
+    {
+        const char* out_adt = cfg.loop_lora.empty() ? "bf16" : loop_lora_act_dtype(out);
+        if (!cfg.loop_lora.empty() && !out_adt) {
+            fprintf(stderr, "radiance: layer %d's delta net output projection reads its activation in "
+                            "two dtypes at once, so this layer cannot carry a loop adapter\n", l);
+            return RAD_E_UNSUPPORTED;
+        }
+        rad_buf share = RAD_BUF_NONE;
+        for (LoopLora& p : cfg.loop_lora) {
+            if (p.site != Config::kSiteOut) continue;
+            if (share && !p.t) p.t = share;
+            p.y = w.h.x;
+            /* The one site here whose activation is not the plane its expand writes: `out` contracts
+             * the codes its quantiser left in `w.o`, and `w.h.x` is the output this patch adds itself
+             * to. Declaring only `y` let the plan recycle those codes between the quantiser and this
+             * contraction, which is a garbage contraction on a looped run rather than a wrong number.
+             * issue_out_lora issues exactly this pair. */
+            {
+                const LoopLoraActPlane pl = loop_lora_act_plane(out, w.o, p.t_rows);
+                p.x_read = pl.x; p.xs_read = pl.xs;
+            }
+            RAD_ARCH_TRY(declare_loop_lora(b, &p, nm.f("blk.%d.%s", l, kSiteNames[Config::kSiteOut]),
+                                           out_adt));
+            share = p.t;
+        }
+    }
+
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h.x);
     /* The same collective for a caller that runs it beside other work (issue_ar, a pipelined
@@ -430,14 +579,40 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
 }
 
 inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
-                         ArPieces* pieces) const {
+                         ArPieces* pieces, int pass) const {
     const RadKVGroupBatch* st = kv_batch(batch, kv_state);
     const RadKVGroupBatch* cv = kv_batch(batch, kv_conv);
-    const int32_t* st_idx = st ? st->state_index : nullptr;
+    const int32_t* st_idx0 = st ? st->state_index : nullptr;
     /* Slots per state_index row: the state, plus scratch when a kernel serving speculation asks
      * for it (RadKVGroupBatch). Passed through unread. */
     const int64_t st_w = st && st->state_index_pitch > 0 ? st->state_index_pitch : 1;
-    const int32_t* cv_idx = cv ? cv->state_index : nullptr;
+    const int32_t* cv_idx0 = cv ? cv->state_index : nullptr;
+
+    /* The loop adapter gives every pass of the looped core its own window in both caches, so a pass
+     * reads back what it wrote and the next pass starts from the base window again. A window is a
+     * COLUMN of each sequence's slot, so it is an offset into `state_index`'s own row, and the
+     * group's `state_index_pitch` is how many columns a sequence has: the plugin sizes both groups
+     * at one per pass. Pass -1 and pass 0 read column 0, the window every build has always used. */
+    const int64_t cv_w = cv && cv->state_index_pitch > 0 ? cv->state_index_pitch : 1;
+    /* Only the core's extra passes have a window of their own: pass 0 and anything outside the core
+     * (-1, a coda layer, run once) read and write window 0, the one every build has. */
+    const int64_t win = pass > 0 ? (int64_t)pass : 0;
+    const int32_t* st_idx = st_idx0 ? st_idx0 + win : nullptr;
+    const int32_t* cv_idx = cv_idx0 ? cv_idx0 + win : nullptr;
+    /* The convolution kernel walks its index operand by the operand's own stride
+     * (libr4d/r4d_gdn_conv_w4_h128_bf16.hip:567 takes any rank at all and :601 hands the device
+     * `cidx->stride[0]`; the fused decode form of the same kernel, libr4d/
+     * r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1512,:1592,:352, does the same), so a
+     * pitched operand is honoured and sequence 2 skips the other passes' columns.
+     *
+     * A group with a single column, read from window 0, keeps the flat operand this file has always
+     * emitted: nothing about a build that asked for no loop adapter, or about the core's first pass,
+     * may differ by so much as an operand's rank, so the pitched form is only reached when a column
+     * other than the first is being addressed. */
+    const bool cv_flat = win == 0 && cv_w == 1;
+    const auto cv_i = [&](const int32_t* idx, int64_t rows) {
+        return cv_flat ? praw(idx, RAD_I32, rows) : praw2(idx, RAD_I32, rows, cv_w);
+    };
 
     const int64_t T = batch->n_tok;
     const int64_t S = batch->n_seq;
@@ -462,11 +637,12 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             in.step(c, w.h, w.in.x, T, r0, n);
             RAD_ISSUE_N(c, op_ab, n, brow_slice(w.h.x, r0, n, g.n_embd), RAD_W(w_ab),
                         brow_slice(w.ab, r0, n, 2 * H));
+            issue_in_lora(c, r0, n, pass);
             RAD_ISSUE_N(c, op_conv_prep, n,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                         RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
                         bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
-                        praw(cv_idx, RAD_I32, 1), praw(batch->positions + r0, RAD_I32, 1),
+                        cv_i(cv_idx, 1), praw(batch->positions + r0, RAD_I32, 1),
                         brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         brows(w.gdec, T), brows(w.beta, T));
             RAD_ISSUE_N(c, op_kkt, n,
@@ -484,6 +660,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
             q_o.step(c, T, r0, n);
             out.step(c, w.o, w.h.x, T, r0, n);
+            issue_out_lora(c, r0, n, pass);
             if (p == 0) pieces->hand(r0, n);
         }
         return;
@@ -507,6 +684,10 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         in.step(c, w.h, w.in.x, T);
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     }
+    /* The loop adapter's patches on all four input projections, over every row of the step: both
+     * outputs exist now, and every consumer of either -- the convolution prep, the fused decode
+     * update, the gated norm -- is below this line. */
+    issue_in_lora(c, 0, T, pass);
 
     /* Each path runs over its own run of sequences. The step is sorted decode-first: decode rows
      * are sequences [0, D) with tokens [0, DT), prefill chunks are [D, S) with the rest. A pure
@@ -550,7 +731,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         qd <= cr_tree_rows) {
         RAD_ISSUE_N(c, op_cr_tree, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
-                    praw(cv_idx, RAD_I32, D),
+                    cv_i(cv_idx, D),
                     bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
@@ -563,7 +744,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     } else if (D > 0 && op_cr && qd <= cr_rows) {
         RAD_ISSUE_N(c, op_cr, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
-                    praw(cv_idx, RAD_I32, D),
+                    cv_i(cv_idx, D),
                     bcol(w.ab, 0, H, DT), bcol(w.ab, H, H, DT),
                     RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
                     praw2(st_idx, RAD_I32, D, st_w), praw(batch->num_accepted, RAD_I32, D),
@@ -575,7 +756,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     } else if (D > 0) {
         RAD_ISSUE_N(c, op_conv_update, qd,
                     bcol(w.in.x, 0, conv_dim, DT), RAD_W(w_conv), RAD_NONE, kv_cache(kv_conv, layer),
-                    praw(cv_idx, RAD_I32, D), praw(batch->num_accepted, RAD_I32, D),
+                    cv_i(cv_idx, D), praw(batch->num_accepted, RAD_I32, D),
                     praw(batch->cu_seqlens, RAD_I32, D + 1),
                     brows(w.q, DT), brows(w.k, DT), brows(w.v, DT));
         RAD_ISSUE_N(c, op_recur, qd,
@@ -611,7 +792,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log),
                         RAD_W(w_dt_bias), kv_cache(kv_conv, layer), praw(cu, RAD_I32, 2),
                         bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
-                        praw(cv_idx, RAD_I32, 1),
+                        cv_i(cv_idx, 1),
                         praw(p == 0 ? batch->ctx_lens : batch->positions + ck, RAD_I32, 1),
                         brows(w.q, T), brows(w.k, T), brows(w.v, T),
                         brows(w.gdec, T), brows(w.beta, T));
@@ -636,7 +817,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                   bcol(w.in.x, 0, conv_dim, T), RAD_W(w_conv), RAD_NONE, RAD_W(w_a_log), RAD_W(w_dt_bias),
                   kv_cache(kv_conv, layer), praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                   bcol(w.ab, 0, H, T), bcol(w.ab, H, H, T),
-                  praw(cv_idx ? cv_idx + D : nullptr, RAD_I32, P),
+                  cv_i(cv_idx ? cv_idx + D * (cv_flat ? 1 : cv_w) : nullptr, P),
                   praw(batch->ctx_lens + D, RAD_I32, P),
                   brows(w.q, T), brows(w.k, T), brows(w.v, T),
                   brows(w.gdec, T), brows(w.beta, T));
@@ -659,6 +840,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                             RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
                 q_o.step(c, T, r0, n);
                 out.step(c, w.o, w.h.x, T, r0, n);
+                issue_out_lora(c, r0, n, pass);
                 if (r0 + n < T) pieces->hand(r0, n);
             }
             return;
@@ -676,9 +858,146 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     }
 
     out.step(c, w.o, w.h.x, T);
+    issue_out_lora(c, 0, T, pass);
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));
+}
+
+/* The four input projections' patches. Each entry takes the next columns of its projection: a
+ * projection this rank holds in more than one run ([q|k|v], three head groups sharded apart) is more
+ * than one entry, and the order of the list is the order of the columns. */
+/* Two rules, and one exception.
+ *
+ * A row split moves `b` and `scale`: `n_lo` is where this rank's columns sit in the CONTAINER's
+ * numbering, because that is the numbering the family's pool is packed at, and `n_len` is how many of
+ * them this rank holds. A column split moves `lora_a` and shortens it: `k_lo` is a column offset
+ * inside this site's padded rows of the rank-3 `a` pool, and `k_len` this rank's width -- the only
+ * read of a factor pool that keeps a pitch, and the reason the plugin pads every family to one pitch
+ * (rad_block_loop_lora.h's TP2 note). The bound cannot be violated by a shard of a site that fits:
+ * the plugin refuses a site whose container `K` exceeds the pitch, and `k_lo + k_len <= K`; it is
+ * checked anyway, because a block that clamped would silently contract its neighbour's factors.
+ *
+ * At --tp 1 every extent this block declares already is the container's, so both offsets stay 0, both
+ * lengths stay full, and the list is rebuilt unchanged: a single-rank build declares exactly what it
+ * declared before the adapter existed.
+ *
+ * The exception is `in_proj_qkv`. It is ONE site in the pool -- one `a`, one `b` block, one `scale`
+ * row of the container's 2*k+v columns -- and this rank's part of it is three disjoint runs once the
+ * q, k and v head groups are sharded separately, while `y`'s plane keeps them adjacent. One
+ * `lora_expand` cannot cover three runs (its `N` is a declared parameter, not an extent), and the
+ * three runs share one contraction of one activation, so the entry becomes the first run's shrink and
+ * expand plus an expand-only entry for each further run: same `a`, same `t`, different columns of
+ * `b`, `scale` and `y`. At --tp 1 the runs are contiguous, so the split does not happen. */
+inline int GdnQ::shard_loop_lora(int l) {
+    const int64_t k_all = (cfg.n_head_k_all > 0 ? cfg.n_head_k_all : cfg.n_head_k) * cfg.head_k;
+    /* This rank's first head within the container, from the head split the config carries: uneven
+     * splits (three ranks over sixteen key heads) name it, an even one is rank times width. */
+    const int64_t kr0 = cfg.uneven() ? cfg.k_first : (int64_t)g.rank * cfg.n_head_k;
+    const int64_t vr0 = cfg.uneven() ? cfg.v_first : (int64_t)g.rank * cfg.n_head_v;
+
+    std::vector<LoopLora> out;
+    out.reserve(cfg.loop_lora.size() + 2);
+    for (const LoopLora& q : cfg.loop_lora) {
+        LoopLora e = q;
+        e.n_lo = 0;
+        e.k_lo = 0;
+        e.n_len = q.N;                       /* the container's, until this rank's slice narrows it */
+        e.k_len = q.K;
+        e.expand_only = false;
+        switch (q.site) {
+        case Config::kSiteA:                 /* a|b: one column per value head */
+        case Config::kSiteB:
+            if (q.N > cfg.n_head_v) { e.n_len = cfg.n_head_v; e.n_lo = vr0; }
+            break;
+        case Config::kSiteZ:                 /* z: one head group of v */
+            if (q.N > cfg.v_dim()) { e.n_len = cfg.v_dim(); e.n_lo = vr0 * cfg.head_v; }
+            break;
+        case Config::kSiteOut:               /* the out projection contracts v: a column split */
+            if (q.K > cfg.v_dim()) { e.k_len = cfg.v_dim(); e.k_lo = vr0 * cfg.head_v; }
+            break;
+        case Config::kSiteQkv: {
+            if (q.N <= cfg.conv_dim()) break;    /* one run: nothing to split */
+            const int64_t off[3] = { kr0 * cfg.head_k, k_all + kr0 * cfg.head_k,
+                                     2 * k_all + vr0 * cfg.head_v };
+            const int64_t len[3] = { cfg.k_dim(), cfg.k_dim(), cfg.v_dim() };
+            for (int i = 0; i < 3; ++i) {
+                LoopLora r = e;
+                r.n_lo   = off[i];
+                r.n_len  = len[i];
+                /* `b` is [N][rank] and `scale` [N] over the container's columns, so a run steps
+                 * through them by its own start. */
+                r.b_off  = q.b_off + off[i] * q.rank;
+                r.s_off  = q.s_off + off[i];
+                r.expand_only = i > 0;
+                out.push_back(r);
+            }
+            continue;
+        }
+        default:
+            break;
+        }
+        if (e.k_lo + e.k_len > e.K || e.n_lo + e.n_len > e.N) {
+            fprintf(stderr, "radiance: layer %d's loop adapter takes this rank's slice of %s at "
+                            "columns [%lld, %lld) of N %lld and [%lld, %lld) of K %lld, which does "
+                            "not fit the container: the shard and the packed factor disagree, so the "
+                            "site is not patchable\n", l, kSiteNames[q.site],
+                    (long long)e.n_lo, (long long)(e.n_lo + e.n_len), (long long)e.N,
+                    (long long)e.k_lo, (long long)(e.k_lo + e.k_len), (long long)e.K);
+            return RAD_E_INVAL;
+        }
+        out.push_back(e);
+    }
+    cfg.loop_lora.swap(out);
+
+    /* And now the same coverage on this rank's widths: what the shard added up has to be exactly the
+     * projection this block declares, or the patch would miss channels or step on its neighbour's. */
+    int64_t sum[Config::kSites] = { 0, 0, 0, 0, 0 };
+    for (const LoopLora& p : cfg.loop_lora) sum[p.site] += p.n_len;
+    const int64_t local[Config::kSites] = { cfg.n_head_v, cfg.n_head_v, cfg.conv_dim(), cfg.v_dim(),
+                                            g.n_embd };
+    for (int s = 0; s < Config::kSites; ++s) {
+        if (sum[s] == local[s]) continue;
+        fprintf(stderr, "radiance: layer %d's loop adapter covers %lld of the %lld columns of %s this "
+                        "rank holds after taking its slice; the entries have to cover them exactly\n",
+                l, (long long)sum[s], (long long)local[s], kSiteNames[s]);
+        return RAD_E_INVAL;
+    }
+    return RAD_OK;
+}
+
+inline void GdnQ::issue_in_lora(RadCtx* c, int64_t r0, int64_t n, int pass) const {
+    if (cfg.loop_lora.empty() || pass == 0 || n <= 0) return;
+    const int     slot = pass > 0 ? pass - 1 : 0;
+    const int64_t H = cfg.n_head_v, conv_dim = cfg.conv_dim(), v_dim = cfg.v_dim();
+    const int64_t in_w = conv_dim + v_dim;
+    /* The activations the base GEMMs read, taken once for all four sites: the fused projection's is
+     * whichever plane `in` contracts (E4M3 codes, rotated int8 codes, or bf16), and the a|b GEMM
+     * always reads the bf16 plane. */
+    RadOperand x_in{}, xs_in{};
+    loop_lora_act(g, in, w.h, r0, n, &x_in, &xs_in);
+    const RadOperand x_ab = brow_slice(w.h.x, r0, n, g.n_embd);
+    int64_t col[Config::kSites] = { 0, 0, 0, conv_dim, 0 };
+    for (const LoopLora& p : cfg.loop_lora) {
+        if (p.site == Config::kSiteOut) continue;
+        const bool ab_site = p.site == Config::kSiteA || p.site == Config::kSiteB;
+        issue_loop_lora(c, &p, (int)n, r0, ab_site ? x_ab : x_in, ab_site ? RAD_NONE : xs_in,
+                        bcol_at(ab_site ? w.ab : w.in.x, r0, ab_site ? 2 * H : in_w,
+                                p.site == Config::kSiteB ? H + col[p.site] : col[p.site],
+                                p.n_len, n), slot);
+        col[p.site] += p.n_len;
+    }
+}
+
+inline void GdnQ::issue_out_lora(RadCtx* c, int64_t r0, int64_t n, int pass) const {
+    if (cfg.loop_lora.empty() || pass == 0 || n <= 0) return;
+    const int slot = pass > 0 ? pass - 1 : 0;
+    RadOperand x{}, xs{};
+    loop_lora_act(g, out, w.o, r0, n, &x, &xs);
+    for (const LoopLora& p : cfg.loop_lora) {
+        if (p.site != Config::kSiteOut) continue;
+        issue_loop_lora(c, &p, (int)n, r0, x, xs, brow_slice(w.h.x, r0, n, g.n_embd), slot);
+    }
 }
 
 }  /* namespace arch */

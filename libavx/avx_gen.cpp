@@ -1544,6 +1544,32 @@ AVX_KERNEL(table_add) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ row_rms */
+/* libref's row_rms: s[r] = sqrt(sum_n x[r, n]^2 / n + eps), the divisor an rmsnorm would have used
+ * kept as a value. The reduction is rmsnorm's own `row_sumsq`, so it does not sum in libref's
+ * ascending order -- but `s` is f32 with no narrowing of its own, so the summation order is the
+ * whole difference (rmsnorm's 1e-6 in f32, not a bf16 store's 4e-3). `eps` is INSIDE the root, so
+ * an all-zero row is sqrt(eps). */
+AVX_KERNEL(row_rms) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *S = &a->t[1];
+    const int64_t n = p_int(a, "n", 0);
+    const float eps = p_f32(a, "eps", 0.0f);
+    if (n <= 0) return RAD_E_SHAPE;
+    /* M is declared as a range, so the row count comes from `s`, exactly as libref reads it; `x`
+     * must hold at least that many rows at its own pitch. */
+    const int64_t rows = numel(S);
+    if (rows <= 0 || rows_of(X, n) < rows) return RAD_E_SHAPE;
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        float* sx = scratch_f32((size_t)n);
+        const float* v = in_row(X, rowoff(X, r, n), n, sx);
+        stt(S, offlin(S, r), std::sqrt(row_sumsq(v, n) / (float)n + eps));
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ mix_rows */
 /* libref's mix_rows: y[r, c] = sum_i w[i] x[r k + i, c], f32 in ascending i, rounded once. */
 AVX_KERNEL(mix_rows) {

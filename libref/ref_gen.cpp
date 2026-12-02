@@ -1243,6 +1243,33 @@ int ref_table_add(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ row_rms */
+/* s[r] = sqrt(sum_n x[r, n]^2 / n + eps): what an rmsnorm would have divided row r by, kept as a
+ * value instead of a divisor (the looped adapter's `rms_per_stream`, which re-imposes the anchor's
+ * scale on the previous state). The sum of squares is f32 in ascending n; `eps` is INSIDE the root,
+ * so an all-zero row is sqrt(eps). `s` is f32 [M] whatever `x`'s dtype, with no rounding of its own. */
+int ref_row_rms(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *S = &a->t[1];
+    const int64_t n = p_int(a, "n", 0);
+    const float eps = p_f32(a, "eps", 0.0f);
+    if (n <= 0) return RAD_E_SHAPE;
+    const int64_t rows = numel(S);
+    if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
+    const int64_t xs = laststride(x);
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t xb = rowoff(x, r, n);
+        float acc = 0.0f;
+        for (int64_t i = 0; i < n; ++i) {
+            const float v = ldt(x, xb + i * xs);
+            acc += v * v;
+        }
+        stt(S, offlin(S, r), std::sqrt(acc / (float)n + eps));
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ mix_rows */
 /* y[r, c] = sum_i w[i] x[r k + i, c], i < k: a Linear(k, 1) across k consecutive rows (Krea 2's
  * text fusion folds twelve tapped layers of a token into one row). f32 sum in ascending i, rounded

@@ -1046,10 +1046,11 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
     return pack_modules(sites, max_rank, mods, info, packed, err);
 }
 
-namespace {
-
 /* For the unnormalised H, <H(A)/128, H(x)> = <A, x>. Transform the original factor
- * in float and round once when writing the BF16 slot. B and the module scale stay unchanged. */
+ * in float and round once when writing the BF16 slot. B and the module scale stay unchanged.
+ *
+ * External linkage, declared in lora.h: the loop-adapter packer in core/loop/ pre-rotates its own
+ * A factors the same way, and the identity above is what both callers depend on. */
 void pack_fwht128_row(uint16_t* dst, const StTensor& factor, int64_t offset, int64_t columns) {
     for (int64_t block = 0; block < columns; block += kLoraTransformWidth) {
         float values[kLoraTransformWidth];
@@ -1066,8 +1067,6 @@ void pack_fwht128_row(uint16_t* dst, const StTensor& factor, int64_t offset, int
             dst[block + i] = rad_f32_to_bf16(values[i] / kLoraTransformWidth);
     }
 }
-
-}  // namespace
 
 int pack_modules(const std::vector<Site>& sites, int max_rank,
                  const std::map<std::string, AdModule>& mods, AdapterInfo* info,

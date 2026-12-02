@@ -132,6 +132,50 @@ public:
     /* The names left out on purpose, for the one-time warning. */
     const std::vector<std::string>& skipped() const { return skipped_; }
 
+    /* ---------------------------------------------------------------- the factor table (Stage 3)
+     * One buffer the architecture plugin declares, as the fold leaves it. `name` is the declared
+     * buffer's name verbatim, `dims` are the full unsharded extents (the upload replicates them to
+     * every rank: a declared buffer has no shard field), and `bytes` is exactly
+     * prod(dims) * itemsize(dtype) -- no slot stride, no padding, nothing to skip at issue.
+     *
+     * `pack()` is the other half of the promise the catalogue is the Stage 1 half of: it reads only
+     * `cfg_` and the catalogue, never a device, and it is independent of the order the file listed
+     * its tensors in, so the same two files pack to the same bytes on every machine. It refuses
+     * rather than guessing: a site missing from a family it was told to pack, a rank that disagrees
+     * with the sidecar, a conditioning tensor narrower than the slot the clamp points at, a source
+     * that is not F32. Every message names the tensor and what was expected.
+     *
+     * Which families are packed follows design §2.4: with `T = cfg_.num_passes` and
+     * `Q = T > 1 ? T - 1 : 0`, the `entry_*`, `ws_gs`/`wa_1mgs`, `mix_*`, `gamma_scale`, `dk1` and
+     * `core_*` families exist only for `T > 1`, because at `T = 1` the extra-pass body never runs;
+     * the `coda_*` family is packed at every `T` including 1, because the coda LoRAs run on pass 0
+     * and are then the only thing an adapter changes.
+     *
+     * The dtype rule is a name rule, and `loop_adapter.cpp`'s own test asserts it on every factor:
+     * a factor whose name ends in `_scale` is F32 and every other one is BF16. In this table that is
+     * four F32 factors -- `entry_scale`, `gamma_scale`, `core_scale`, `coda_scale` -- because each is
+     * read as `lora_expand`'s `scale` operand, which that row takes as `const float*` with its row
+     * and column strides from `stride[rank - 2]` and `stride[rank - 1]`
+     * (libr4d/r4d_lora_bf16.hip:900). Everything else is BF16 because the arch issues it against
+     * BF16 activations, and `ws_gs`, `wa_1mgs` and `dk1` specifically because they are a `mul`'s `b`
+     * operand and a `mul` row takes one dtype for all three operands
+     * (libr4d/r4d_model_bf16.hip:2423). Either way round is refused -- on the card, and by
+     * `check_pack_against_declared` before the first copy.
+     *
+     * The two `a` families are rank 3 and pitched: `[sites][rank][pitch]` with `pitch` the largest K
+     * in that family, because a K-split site is read as [rank, k_len] at row pitch K_site and one
+     * declaration carries one stride, so the widest site decides for all of them. The columns
+     * [K_i, pitch) are zeros. The `b` and `_scale` families are not padded -- N is never split -- so
+     * their offsets are the running sums of the sites' N * rank and N. */
+    struct PackedFactor {
+        std::string name;              /* the buffer name the plugin declares, verbatim */
+        int dtype = RAD_F32;           /* RAD_BF16 or RAD_F32 */
+        std::vector<int64_t> dims;     /* row-major, full (unsharded) extents */
+        std::vector<uint8_t> bytes;    /* exactly prod(dims) * itemsize */
+    };
+
+    int pack(std::vector<PackedFactor>* out, std::string* err) const;
+
     /* Counts the architecture plugin declares against, derived from the catalogue rather than
      * hard-coded so a checkpoint with a different mix fails its own declare rather than this one. */
     int n_core_gdn_steps() const { return n_core_gdn_; }
@@ -153,6 +197,40 @@ private:
  * `core_steps.<i>.`, `coda.<j>.` and `workspace_entry.` are the three families; anything else is
  * refused at load. */
 bool is_known_prefix(const std::string& name);
+
+/* ---------------------------------------------------------------- the two-way check (Stage 3)
+ * What `Engine::loop_upload()` knows about one buffer the program declares, stripped of everything
+ * a host test cannot have: the name, the declared dtype, and the bytes the arena pays for. */
+struct DeclaredFactor {
+    std::string name;
+    int dtype = RAD_F32;
+    int64_t bytes = 0;
+};
+
+/* A declared buffer named exactly `loop.slot.<N>`, which carries no source tensor: the plugin asks
+ * for a constant table and the engine fills the declared extent with the I32 value N. The only name
+ * in this form published so far is `loop.slot.0`, whose every element is 0. Returns N, or -1 for a
+ * name that is not one; `bytes` is checked to be whole I32 elements. */
+int loop_slot_constant(const std::string& name);
+
+/* The name a declared buffer is matched on. `Builder::scoped` prefixes a plugin's declarations with
+ * its build scope, so a buffer declared `loop.entry_a` inside a scope arrives as `<scope>.loop.entry_a`;
+ * the contract is written on the `loop.` end, and both the check below and the upload compare this. */
+std::string loop_buffer_key(const std::string& declared_name);
+
+/* The contract between the folded table and the declarations, checked before the first copy and
+ * with no device in sight, because a mismatch is a bug in one of the two and not a condition a
+ * running engine can recover from. Every declared buffer whose name starts with `loop.` takes part;
+ * anything else the program declares is not this check's business. Refuses, with one message
+ * naming every offender:
+ *   - a packed factor no declared buffer carries, and a declared `loop.` buffer no packed factor
+ *     carries (a `loop.slot.<N>` name counts as carried: the upload fills it from its own size);
+ *   - a size mismatch, naming the buffer, the bytes declared and the bytes packed;
+ *   - a declared dtype the packed factor disagrees with.
+ * `*err` is the whole sentence, so the caller can print it as one line. */
+int check_pack_against_declared(const std::vector<Adapter::PackedFactor>& packed,
+                               const std::vector<DeclaredFactor>& declared,
+                               std::string* err);
 
 }  /* namespace loop */
 }  /* namespace rad */

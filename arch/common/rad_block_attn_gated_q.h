@@ -19,6 +19,7 @@
 #ifndef RAD_BLOCK_ATTN_GATED_Q_H
 #define RAD_BLOCK_ATTN_GATED_Q_H
 
+#include "rad_block_loop_lora.h"
 #include "rad_linear.h"
 
 #include <cstring>
@@ -122,6 +123,8 @@ struct AttnGatedQ {
     /* The input was normed and quantised by the caller; this block declares no norm. */
     bool       ext_in = false;
     LinearQ  qg{}, kp{}, vp{}, o{};
+    /* This layer's four `self_attn` loop-adapter sites, when it has any (declare_lora_sites). */
+    LoopLora lo_q{}, lo_k{}, lo_v{}, lo_o{};
     /* Set by the architecture after declare: a `prefetch` of the out projection's leading bytes
      * (decl_prefetch, rad_arch.h), issued behind the q, k and v projections on decode steps
      * (prefetch_beside). 0 where none is declared. */
@@ -200,8 +203,111 @@ struct AttnGatedQ {
      * rad_arch.h): one behind the prologue and the store, one behind the attention, one behind
      * the gate where the gate is a launch of its own. Null, and on the paths that return early,
      * nothing is asked of it. */
+    /* ======================================= the looped core (arch/qwen4exp_fp8)
+     * One attention cache of its own per pass after the first. The arch declares the group and the
+     * two rows that read and write it -- the pass's `attn_paged` and `kv_store` -- because a group
+     * has to be declared where no other group's handle moves, and fills these in once they exist.
+     * `pass_kv[p-1]` is pass p's. Empty, and every pass path below is unreachable. */
+    struct PassKV {
+        rad_kvgroup kv       = 0;
+        rad_op      op_attn  = 0;
+        rad_op      op_store = 0;
+    };
+    PassKV pass_kv[8];            /* RadArgs::max_loop_passes */
+    int    n_pass_kv = 0;
+
+    /* The four `self_attn` sites: `q_proj` (the q|gate projection), `k_proj`, `v_proj` and
+     * `o_proj`. The arch computes each site's place in the packed pool -- it depends on the site
+     * order of the whole model -- and this completes them with the block's own activation and
+     * output buffers and declares the two rows. Call with no pool for a layer that has no sites
+     * (the prelude of a looped core, or any layer of a build with no adapter): the pair stays
+     * undeclared and every issue below does nothing. */
+    int declare_lora_sites(RadBuilder* b, int64_t rows, int world_rank,
+                           LoopLora sq, LoopLora sk, LoopLora sv, LoopLora so,
+                           int* skipped = nullptr) {
+        struct Pick { LoopLora* s; const LinearQ* lin; const char* tag; rad_buf y; };
+        const Pick pick[4] = { { &sq, &qg, "q_proj", w.qg }, { &sk, &kp, "k_proj", w.k },
+                               { &sv, &vp, "v_proj", w.v }, { &so, &o,  "o_proj", w.h.x } };
+        for (const Pick& e : pick) {
+            LoopLora& s = *e.s;
+            if (s.a == RAD_BUF_NONE) continue;
+            const LinearQ& L = *e.lin;
+            /* The rank's slice of each axis, from the projection's own declared extents: a row
+             * split moves `b` and `scale`, a column split moves `a` and shortens it. */
+            s.t_rows = rows;
+            s.y      = e.y;
+            /* The activation the shrink will read, named at declare so the plan keeps the plane
+             * alive as long as the passes need it. It is not `y`: for an fp8 trunk the issue at the
+             * foot of this file hands `lora_shrink` the quantised code and its scale off the block
+             * input (`w.h.q`, `w.h.s`), and `y` is this projection's own output. One call to the
+             * one function the issue calls, so the two cannot answer differently. */
+            {
+                const LoopLoraActPlane pl = loop_lora_act_plane(L, w.h, rows);
+                s.x_read  = pl.x;
+                s.xs_read = pl.xs;
+            }
+            s.n_len  = L.N;
+            s.k_len  = L.K;
+            s.n_lo   = s.N > L.N ? (int64_t)world_rank * L.N : 0;
+            s.k_lo   = s.K > L.K ? (int64_t)world_rank * L.K : 0;
+            /* The input may be split across ranks (`o_proj`: K is the full query width, this rank
+             * holds one head group of it) and the site is still patchable, because the family's
+             * `a` pool is declared rank 3 [n_sites][rank][K_pitch] with a pitch the widest input in
+             * the family. `pool3` then reads the factor at the declared stride
+             * (libref/ref_lora.cpp:38-46, libr4d/r4d_lora_bf16.hip:748-753), so `k_lo` is a real
+             * column offset inside this site's padded rows, and `issue_loop_lora` pins the operand
+             * to one slot's rows so the declared extents stay inside the buffer. A site wider than
+             * the pitch is refused by the arch, where the pitch is known; nothing here silently
+             * reads another rank's columns. A site whose OUTPUT is split (`q_proj`, `gate_proj`)
+             * never needed any of this: its `lora_b` rows are a row offset. */
+            s.a_pitched = true;
+            const char* adt = (L.bf16 || L.ggml)   ? "bf16"
+                : L.i8                              ? "i8"
+                : (!L.row_i8 && !L.w4)              ? "fp8_e4m3"
+                                                    : nullptr;
+            if (!adt) {
+                fprintf(stderr, "radiance: layer %d's loop adapter needs an fp8, int8 or bf16 "
+                                "trunk for `self_attn.%s`; a %s weight's detour would have to read "
+                                "a quantised copy of its own\n",
+                        layer, e.tag, L.row_i8 ? "row-int8" : "4-bit");
+                return RAD_E_UNSUPPORTED;
+            }
+            s.rotated = L.i8_rot;             /* the codes are in the fwht128 basis; `a` is stored
+                                               * pre-rotated to match (build spec section 4) */
+            char nm[96];
+            std::snprintf(nm, sizeof nm, "L%d.self_attn.%s", layer, e.tag);
+            RAD_ARCH_TRY(declare_loop_lora(b, &s, nm, adt));
+        }
+        lo_q = sq; lo_k = sk; lo_v = sv; lo_o = so;
+        return RAD_OK;
+    }
+
+    /* The detour beside one projection, at the block input's rows. `y` is the base GEMM's own
+     * output buffer, so `o_proj`'s lands before the block's all-reduce: a column-parallel
+     * projection's delta is a partial like its base term and the same reduction carries it, which
+     * is why no new collective appears anywhere in the looped core. */
+    /* The two launches, through the one body every family's sites use. The pass rule is the
+     * core's: -1 outside the looped core reads factor block 0, 0 issues nothing, p >= 1 inside it
+     * reads block p - 1 -- and the helper takes the block index, which is one less than the pass.
+     * Nothing here names a factor's extent or offset any more: `issue_loop_lora` pins the operand
+     * to this site's own block in both layouts (rank 3 padded `a`, dense `b` and `scale`), which
+     * is what keeps the declared extents inside the pool and the element count equal to what
+     * `lora_shrink` and `lora_expand` ask for. */
+    void issue_site(RadCtx* c, const LoopLora& s, const LinearQ& L, int pass,
+                    int64_t rows, rad_buf y) const {
+        if (pass == 0 || s.op_shrink == RAD_OP_NONE || rows <= 0) return;
+        RadOperand x{}, xs{};
+        loop_lora_act(g, L, w.h, 0, rows, &x, &xs);   /* the plane its GEMM actually read */
+        issue_loop_lora(c, &s, (int) rows, 0, x, xs, brows(y, rows),
+                        pass >= 1 ? (int) (pass - 1) : 0);
+    }
+
+    /* `pass`: the looped core's pass this step body runs at, -1 outside it (the prelude and the
+     * coda, where the coda's sites apply), 0 the core's first pass (base weights alone), >= 1 an
+     * extra pass, which reads and writes its own attention cache. Every pass < the core's is the
+     * trunk path, unchanged. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
-              ArPieces* pieces = nullptr, const SideOps* side = nullptr) const;
+              ArPieces* pieces = nullptr, const SideOps* side = nullptr, int pass = -1) const;
     bool issues_ar(int64_t T) const { return op_ar && !ar_taken(g, T, ar_out, ar_out_take); }
     void issue_ar(RadCtx* c, int64_t r0, int64_t rows) const {
         RAD_ISSUE_N(c, op_ar_ov ? op_ar_ov : op_ar, rows * g.n_embd,
@@ -652,8 +758,15 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
 }
 
 inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
-                               ArPieces* pieces, const SideOps* side) const {
-    const RadKVGroupBatch* kvb = kv_batch(batch, kv);
+                               ArPieces* pieces, const SideOps* side, int pass) const {
+    /* An extra pass of the looped core keeps its own attention cache, its own page table and its
+     * own lengths (build §4.1): everything below reads `akv` instead of the trunk's group, which
+     * is what keeps pass p from reading what pass 0 wrote. `aop` is that cache's own attention row,
+     * declared with the group. */
+    const bool extra  = pass >= 1 && pass <= n_pass_kv;
+    const rad_kvgroup akv = extra ? pass_kv[pass - 1].kv : kv;
+    const rad_op      aop = extra ? pass_kv[pass - 1].op_attn : op_attn;
+    const RadKVGroupBatch* kvb = kv_batch(batch, akv);
     const int32_t* slot  = kvb ? kvb->slot_mapping : nullptr;
     const int32_t* table = kvb ? kvb->block_table  : nullptr;
     const int32_t* used  = kvb ? kvb->seqused      : nullptr;
@@ -729,6 +842,12 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         kp.step(c, w.h, w.k,  T);
         vp.step(c, w.h, w.v,  T);
     }
+    /* The three input projections' sites, each beside the GEMM whose output it corrects. Pass 0
+     * issues none -- the core's first pass runs the base weights alone -- so these run on the
+     * extra passes and in the coda. */
+    issue_site(c, lo_q, qg, pass, T, w.qg);
+    issue_site(c, lo_k, kp, pass, T, w.k);
+    issue_site(c, lo_v, vp, pass, T, w.v);
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);
 
@@ -736,7 +855,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * itself, and rotates k in place like the unfused ops. It reads one rotary component per
      * token, so a pass with media tokens (differing components) takes the unfused path with the
      * full [3, T] positions. */
-    const bool fuse_ok = T <= fused_rows && !rope_mixed(batch);
+    const bool fuse_ok = T <= fused_rows && !rope_mixed(batch) && !extra;
     /* A streamed group folds the streamed store into the prologue instead (op_fused_stream); one
      * whose layer has no mirror row leaves the store to store_cache, which fails the step. */
     const bool streamed = kvb && kvb->stream;
@@ -774,7 +893,14 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
     }
 
-    if (!fused_kv && !folded_stream) store_cache(c, kvb, slot, T);
+    if (extra) {
+        /* The pass's own cache, through the `kv_store` declared with its group. The prologue above
+         * is the unfused one for this reason alone: the fused forms name the trunk's group. */
+        if (pass_kv[pass - 1].op_store)
+            RAD_ISSUE_N(c, pass_kv[pass - 1].op_store, T,
+                        brows(w.k, T), brows(w.v, T), praw(slot, RAD_I32, T),
+                        kv_cache(akv, layer));
+    } else if (!fused_kv && !folded_stream) store_cache(c, kvb, slot, T);
     if (side) side->at(0);
 
     /* Sparse attention issues one row per query. `attn_paged` indexes its block table and length
@@ -815,7 +941,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     auto sequ_rows = [&](int64_t off, int64_t rows) {
         return by_table ? praw(used + off, RAD_I32, rows) : brow_slice(qsa_sequ, off, rows, 1);
     };
-    const bool gated = sparse && op_attn_gq;
+    const bool gated = sparse && op_attn_gq && !extra;
     /* A streamed group's selection, per launch: make the rows' blocks resident and rewrite `sel`
      * as ring slots, after this layer's store (a block copied in from the mirror must carry this
      * step's tokens) and before the attention. A pass on the stage view leaves `sel` as block ids
@@ -843,7 +969,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                 resolve_sel(off, rows);
                 RAD_ISSUE_N(c, op_attn_gq, 1,
                             brow_slice(w.q, off, rows, qw),
-                            kv_cache(kv, layer),
+                            kv_cache(akv, layer),
                             sel_rows(off, rows), sequ_rows(off, rows),
                             RAD_NONE, RAD_NONE, RAD_NONE,
                             brow_slice(w.attn.x, off, rows, qw),
@@ -866,7 +992,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             resolve_sel(off, rows);
             RAD_ISSUE_N(c, op_attn_gq, 1,
                         brow_slice(w.q, off, rows, qw),
-                        kv_cache(kv, layer),
+                        kv_cache(akv, layer),
                         sel_rows(off, rows), sequ_rows(off, rows),
                         RAD_NONE, RAD_NONE, RAD_NONE,
                         brow_slice(w.attn.x, off, rows, qw),
@@ -880,9 +1006,9 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         for (int64_t off = 0; off < T; off += chunk) {
             const int64_t rows = (T - off) < chunk ? (T - off) : chunk;
             resolve_sel(off, rows);
-            RAD_ISSUE_N(c, op_attn, 1,
+            RAD_ISSUE_N(c, aop, 1,
                         brow_slice(w.q, off, rows, qw),
-                        kv_cache(kv, layer),
+                        kv_cache(akv, layer),
                         sel_rows(off, rows), sequ_rows(off, rows),
                         RAD_NONE, RAD_NONE, RAD_NONE,
                         brow_slice(w.attn.x, off, rows, qw));
@@ -925,39 +1051,39 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                                ? batch->max_q_len_decode : batch->max_q_len;
         auto tree_rows = [&]() {
             RAD_ISSUE_N(c, op_attn_tree, qd,
-                        brows(w.q, DT), kv_cache(kv, layer),
+                        brows(w.q, DT), kv_cache(akv, layer),
                         praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
                         RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
                         brows(w.attn.x, DT), praw(batch->spec_parent, RAD_I32, DT));
         };
-        if (tree_step && D == batch->n_seq) {
+        if (tree_step && !extra && D == batch->n_seq) {
             tree_rows();
         } else if (batch->phase == RAD_PHASE_MIXED && D > 0 && D < batch->n_seq &&
             batch->max_q_len_decode > 0 && qp > batch->max_q_len_decode) {
             const int64_t P = batch->n_seq - D;
-            if (tree_step) tree_rows();
+            if (tree_step && !extra) tree_rows();
             else
-            RAD_ISSUE_N(c, op_attn, batch->max_q_len_decode,
-                        brows(w.q, DT), kv_cache(kv, layer),
+            RAD_ISSUE_N(c, aop, batch->max_q_len_decode,
+                        brows(w.q, DT), kv_cache(akv, layer),
                         praw2(table, RAD_I32, D, pitch), praw(used, RAD_I32, D),
                         RAD_NONE, RAD_NONE, praw(batch->cu_seqlens, RAD_I32, D + 1),
                         brows(w.attn.x, DT));
-            RAD_ISSUE_N(c, op_attn, g.max_tok,
-                        brows(w.q, T), kv_cache(kv, layer),
+            RAD_ISSUE_N(c, aop, g.max_tok,
+                        brows(w.q, T), kv_cache(akv, layer),
                         praw2(table ? table + D * pitch : nullptr, RAD_I32, P, pitch),
                         praw(used ? used + D : nullptr, RAD_I32, P),
                         RAD_NONE, RAD_NONE, praw(batch->cu_seqlens + D, RAD_I32, P + 1),
                         brows(w.attn.x, T));
         } else {
-            RAD_ISSUE_N(c, op_attn, batch->max_q_len,
-                        brows(w.q, T), kv_cache(kv, layer),
+            RAD_ISSUE_N(c, aop, batch->max_q_len,
+                        brows(w.q, T), kv_cache(akv, layer),
                         praw2(table, RAD_I32, batch->n_seq, pitch),
                         praw(used, RAD_I32, batch->n_seq),
                         RAD_NONE, RAD_NONE,
                         /* cu_seqlens: verify rows may be of different lengths. */
                         praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                         brows(w.attn.x, T));
-            if (tree_step) tree_rows();
+            if (tree_step && !extra) tree_rows();
         }
     }
 
@@ -981,6 +1107,10 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     if (side && !gated) side->at(2);
 
     o.step(c, w.attn, w.h.x, T);
+    /* `o_proj`'s site, in front of the reduction: an out projection is column-parallel, so this
+     * rank's delta is a partial like its base term and the block's own all-reduce carries it. That
+     * is why the looped core adds no collective anywhere (build §4). */
+    issue_site(c, lo_o, o, pass, T, w.h.x);
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));

@@ -349,6 +349,126 @@ static int check_loop_caches(const std::vector<KVGroupInfo>& groups, const char*
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ the looped adapter's table
+ *
+ * The fold itself is host work -- `Adapter::pack`, core/loop/loop_adapter.cpp -- and this is the copy
+ * that makes it readable by a kernel. Three properties of the buffers decide the shape of it:
+ *
+ *   - they are `RAD_BUF_PERSIST`, so each keeps its arena offset at every arena level and the address
+ *     taken here is the address every later step sees;
+ *   - the bytes come off the top of the arena, before the weights and the KV cache are split
+ *     (core/mem/vram_budget.cpp:213), so what the table costs shows up as a smaller cache rather than
+ *     as a second accounting the budget has never heard of;
+ *   - a declared buffer has no shard field, so the whole table is replicated on every rank -- 131 MB
+ *     of factors at two passes, 209 MB at eight, plus whatever the plugin's `loop.slot.<N>` tables ask
+ *     for -- and `--placement expert_tiered` never touches any of it, because the tiering planner
+ *     walks `prog.weights` only (core/place/planner.cpp:369).
+ *
+ * The two-way name check runs before the first copy and on every rank's own program: a factor with no
+ * buffer and a buffer with no factor are one bug seen from either side, the fold and the declarations
+ * disagreeing about the table. Skipping the offender is not survivable -- the kernel that reads that
+ * buffer would run on arena bytes -- so this refuses the launch. */
+int Engine::loop_upload() {
+    /* The one guard, and the whole of what a process without --loop-adapter pays: one counter. No
+     * fold, no allocation, no stream, no device call, no log line. */
+    if (loop_adapter_.tensor_count() == 0) return RAD_OK;
+
+    std::vector<rad::loop::Adapter::PackedFactor> packed;
+    std::string why;
+    int st = loop_adapter_.pack(&packed, &why);
+    if (st != RAD_OK) {
+        RAD_ERR("loop adapter: the fold refused: %s", why.c_str());
+        return st;
+    }
+
+    std::vector<std::vector<rad::loop::DeclaredFactor>> declared(ranks_.size());
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        for (const BufferInfo& b : ranks_[ri]->program.buffers) {
+            if (!rad::loop::loop_buffer_key(b.name).starts_with("loop.")) continue;
+            declared[ri].push_back({b.name, (int) b.decl.dtype, b.bytes});
+        }
+        why.clear();
+        const int chk = rad::loop::check_pack_against_declared(packed, declared[ri], &why);
+        if (chk != RAD_OK) {
+            RAD_ERR("rank %zu: the looped adapter cannot be uploaded: %s", ri, why.c_str());
+            return chk;
+        }
+    }
+
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        const Program& P = r.program;
+        if (rad_dev_set(r.device) < 0) {
+            RAD_ERR("rank %zu: loop adapter: cannot bind its device", ri);
+            return RAD_E_DEVICE;
+        }
+        /* One private stream per rank, for the reason Engine::lora_copy gives (core/engine_lora.cpp
+         * :325): the compute stream may be recording a pass, and a copy issued into it becomes part
+         * of the graph instead of the bytes the graph starts with. */
+        RadStream cpy{};
+        if (rad_stream_create(&cpy, 0) < 0) {
+            RAD_ERR("rank %zu: loop adapter: no copy stream", ri);
+            return RAD_E_DEVICE;
+        }
+        int rc = RAD_OK;
+        size_t buffers = 0;
+        int64_t total = 0;
+        std::vector<uint8_t> fill;      /* a `loop.slot.<N>` buffer, sized by its own declaration */
+        for (size_t bi = 1; bi < P.buffers.size() && rc == RAD_OK; ++bi) {
+            const BufferInfo& b = P.buffers[bi];
+            const std::string key = rad::loop::loop_buffer_key(b.name);
+            if (!key.starts_with("loop.")) continue;
+            const rad::loop::Adapter::PackedFactor* f = nullptr;
+            for (const auto& p : packed)
+                if (p.name == key) { f = &p; break; }
+            const void* src = nullptr;
+            const int64_t n = b.bytes;
+            if (f) {
+                src = f->bytes.data();
+            } else {
+                /* The constant table the plugin declared and no tensor carries. The declared size is
+                 * the whole instruction, so it is written here rather than refused: the check above
+                 * already established this name is `loop.slot.<N>` and I32. */
+                const int v = rad::loop::loop_slot_constant(key);
+                if (v < 0) {
+                    rc = RAD_E_STATE;
+                    RAD_ERR("rank %zu: loop adapter: buffer '%s' has neither a factor nor a constant",
+                            ri, b.name.c_str());
+                    break;
+                }
+                fill.assign((size_t) n, 0);
+                const int32_t word = (int32_t) v;
+                for (int64_t at = 0; at + 4 <= n; at += 4) std::memcpy(fill.data() + at, &word, 4);
+                src = fill.data();
+            }
+            char* dst = (char*) r.ctx.buf_ptr((rad_buf) bi);
+            if (!dst) {
+                rc = RAD_E_STATE;
+                RAD_ERR("rank %zu: loop adapter: buffer '%s' has no address", ri, b.name.c_str());
+                break;
+            }
+            if (n > 0 && rad_memcpy_async(dst, src, (size_t) n, cpy) < 0) {
+                rc = RAD_E_DEVICE;
+                RAD_ERR("rank %zu: loop adapter: the copy into '%s' failed", ri, b.name.c_str());
+                break;
+            }
+            ++buffers;
+            total += n;
+        }
+        const int sy = rad_stream_sync(cpy);
+        rad_stream_destroy(cpy);
+        if (rc == RAD_OK && sy < 0) {
+            rc = RAD_E_DEVICE;
+            RAD_ERR("rank %zu: loop adapter: the copies did not land", ri);
+        }
+        if (rc != RAD_OK) return rc;
+        RAD_INFO("rank %zu: the looped adapter's table is on the card -- %zu buffers from %zu packed "
+                 "factors, %s, adapter digest %016llx", ri, buffers, packed.size(),
+                 humanb(total).c_str(), (unsigned long long) loop_adapter_.digest());
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ locked host memory */
 int64_t Engine::host_margin_bytes() const {
     return std::max(host_headroom_bytes(), broker_ ? broker_->host_margin() : (int64_t)0);
@@ -5933,6 +6053,12 @@ int Engine::start() {
     /* Runtime LoRA: the startup adapters, copied into their slots now that every rank's pools
      * have an address and before any step can read them. */
     RAD_TRY(lora_start());
+
+    /* The looped core's adapter, folded and copied now that every rank's buffers have an address:
+     * the table is read by the first step that runs a pass past the first, so it has to be on the
+     * card before the StepSlots that describe that step exist. Nothing happens without
+     * --loop-adapter, and every refusal here names the buffer or the tensor that caused it. */
+    RAD_TRY(loop_upload());
 
     /* ---- the loan: the cache's idle blocks, lent to the expert slab in place -----------------
      *

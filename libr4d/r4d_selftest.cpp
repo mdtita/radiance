@@ -12910,6 +12910,62 @@ void table_add_cases(const Plugin& pl) {
        fmt("%lld values differ", (long long)bad));
 }
 
+/* s[r] = sqrt(sum_n x[r, n]^2 / n + eps): each row's root-mean-square as a value. Held to the
+ * host's f64 sum (the f32 block sum is the only difference) at the looped entry's own shape,
+ * n = 2560 with a row pitch, and to sqrt(eps) exactly for an all-zero row. */
+void row_rms_cases(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "row_rms_bf16");
+    if (!r) { ok("row_rms_bf16", false, "row absent"); return; }
+    const double eps = 1e-6;
+    struct C { int64_t M, n; int64_t xld; };
+    for (const C& c : { C{ 3, 2560, 2560 + 64 }, C{ 1, 2560, 2560 }, C{ 3, 1920, 1920 } }) {
+        std::vector<float> x = randv((size_t)(c.M * c.xld), 1.0f);
+        for (float& v : x) v = bfr(v);
+        /* Row 0 of the M = 3 cases is all zeros: the result must be sqrt(eps), not 0 and not NaN. */
+        if (c.M == 3) for (int64_t i = 0; i < c.xld; ++i) x[(size_t)i] = 0.0f;
+        RadTensor tx = T(up_bf16(x), RAD_BF16, { c.M, c.n });
+        tx.stride[0] = c.xld;
+        void* ds = dalloc((size_t)c.M * 4);
+        const int rc = launch(r, { tx, T(ds, RAD_F32, { c.M }) },
+                              { PI("M", c.M), PI("n", c.n), PF("eps", eps), PS("dtype", "bf16") });
+        if (rc != RAD_OK) {
+            ok("row_rms_bf16", false, fmt("M %lld n %lld rc %d", (long long)c.M, (long long)c.n, rc));
+            return;
+        }
+        std::vector<float> want((size_t)c.M);
+        for (int64_t m = 0; m < c.M; ++m) {
+            double acc = 0.0;
+            for (int64_t i = 0; i < c.n; ++i) {
+                const double v = x[(size_t)(m * c.xld + i)];
+                acc += v * v;
+            }
+            want[(size_t)m] = (float)std::sqrt(acc / (double)c.n + eps);
+        }
+        const std::vector<float> got = down_f32(ds, (size_t)c.M);
+        double worst = 0.0;
+        int64_t bad = 0;
+        for (int64_t m = 0; m < c.M; ++m) {
+            if (!std::isfinite(got[(size_t)m])) { ++bad; continue; }
+            const double d = std::fabs(got[(size_t)m] - want[(size_t)m]);
+            worst = std::max(worst, d / std::fabs(want[(size_t)m]));
+        }
+        ok(fmt("row_rms_bf16 M %lld n %lld, a pitched row (worst rel %.3g, bound 1e-6)",
+               (long long)c.M, (long long)c.n, worst).c_str(),
+           bad == 0 && worst <= 1e-6, fmt("%lld non-finite", (long long)bad));
+        if (c.M == 3) {
+            /* The kernel takes the root with sqrtf on the card and libref with the host's double
+             * sqrt, so the two can sit an ulp apart; what must hold exactly is that the row is
+             * sqrt(eps) and not the 0 an eps-outside-the-root or an unset eps would give. */
+            const float w0 = (float)std::sqrt(eps);
+            const float g0 = got[0];
+            ok("row_rms_bf16 an all-zero row is sqrt(eps)",
+               std::isfinite(g0) && g0 != 0.0f &&
+               std::fabs(g0 - w0) <= std::numeric_limits<float>::epsilon() * w0,
+               fmt("got %.9g, want %.9g", g0, w0));
+        }
+    }
+}
+
 /* y[r, c] = sum_i w[i] x[r k + i, c], twelve taps of 2560. */
 void mix_rows_cases(const Plugin& pl) {
     const RadKernelInfo* r = find(pl, "mix_rows_bf16");
@@ -39734,6 +39790,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("cond_aug_f32")) ups::cond_aug_cases(pl);
     /* The joint image generators' ops. */
     if (sel("table_add_bf16")) g3::table_add_cases(pl);
+    if (sel("row_rms_bf16")) g3::row_rms_cases(pl);
     if (sel("mix_rows_bf16")) g3::mix_rows_cases(pl);
     if (sel("chan_stats_bf16")) g3::chan_stats_cases(pl);
     if (sel("chan_stats_f32")) g3::chan_stats_f32_cases(pl);

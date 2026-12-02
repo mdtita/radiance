@@ -38,6 +38,12 @@ std::vector<Case> build_cases() {
                               EB(7, 640, w, 2));
         add("rmsnorm_p",   { HI("M", 3), HI("n", 645), HF("eps", 1e-5), HS("dtype", dt) },
                               EB(3, 645, w, 2));
+        /* row_rms is rmsnorm_p's divisor returned as a value, so it takes the same shapes: 640 is
+         * whole vectors, 645 catches the tail. Only M*n*w bytes are read; s is M f32. */
+        add("row_rms",     { HI("M", 7), HI("n", 640), HF("eps", 1e-6), HS("dtype", dt) },
+                              EB(7, 640, w, 1));
+        add("row_rms",     { HI("M", 3), HI("n", 645), HF("eps", 1e-5), HS("dtype", dt) },
+                              EB(3, 645, w, 1));
         add("rmsnorm_add", { HI("M", 5), HI("n", 640), HF("eps", 1e-6), HS("dtype", dt),
                              HF("wadd", 0) }, EB(5, 640, w, 4));
         add("layernorm",   { HI("M", 5), HI("n", 645), HF("eps", 1e-5), HS("dtype", dt) },

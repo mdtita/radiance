@@ -287,6 +287,9 @@ int     r4d_rad_attn_prefix_self      (const RadArgs*, RadStream);
 int     r4d_rad_attn_dense_h128       (const RadArgs*, RadStream);
 int     r4d_rad_attn_cross            (const RadArgs*, RadStream);
 int     r4d_rad_table_add             (const RadArgs*, RadStream);
+/* Each row's root-mean-square as a value (r4d_gen.hip): the s_hat scale the looped adapter's
+ * workspace entry re-imposes on its previous state. bf16 x [M, n] in, f32 s [M] out. */
+int     r4d_rad_row_rms               (const RadArgs*, RadStream);
 int     r4d_rad_mix_rows              (const RadArgs*, RadStream);
 int     r4d_rad_chan_stats            (const RadArgs*, RadStream);
 int     r4d_rad_attn_dense_wide       (const RadArgs*, RadStream);

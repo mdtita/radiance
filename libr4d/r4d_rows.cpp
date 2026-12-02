@@ -3074,6 +3074,10 @@ static const RadParamSpec pTableAdd[] = { P_INT("M"), P_INT("n"), P_INT("L"), P_
 static const RadOperandSpec oTableAdd[] = {
     { "x", RAD_OPD_IN, 0 }, { "t", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
 };
+static const RadParamSpec pRowRms[] = { P_INT("M"), P_INT("n"), P_F64("eps"), P_STR("dtype") };
+static const RadOperandSpec oRowRms[] = {
+    { "x", RAD_OPD_IN, 0 }, { "s", RAD_OPD_OUT, 0 },
+};
 static const RadParamSpec pMixRows[] = { P_INT("M"), P_INT("n"), P_INT("k"), P_STR("dtype") };
 static const RadParamSpec pChanStats[] = { P_INT("M"), P_INT("n"), P_STR("mode"), P_INTO("var"),
                                            P_F64O("eps"), P_STR("dtype") };
@@ -4582,6 +4586,10 @@ static const RadOpSchema kSchemas[] = {
     SCHEMA("table_add", pTableAdd, oTableAdd,
            "y[r, l n + c] = x[r, c] + t[l, c]: a shared modulation row plus each of L learned rows, "
            "f32 sum rounded once."),
+    SCHEMA("row_rms", pRowRms, oRowRms,
+           "s[m] = sqrt(sum_n x[m, n]^2 / n + eps): the root-mean-square an rmsnorm would have "
+           "divided row m by, kept as a value instead of a divisor. f32 sum of squares; `eps` is "
+           "INSIDE the root, so an all-zero row gives sqrt(eps). `M` is x's rows."),
     SCHEMA("chan_stats", pChanStats, oChanStats,
            "a latent through per-channel statistics held as weights: denorm rd(rd(x std) + mean), "
            "norm rd(rd(x - mean) / std); std is s, or sqrt(s + eps) with var 1."),
@@ -11749,6 +11757,15 @@ R4D_ROT_QK_ROWS(i6r, I6r, "6")
   RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
   ROW(cGenRows8), NOTUNE,
   nullptr, nullptr, r4d_rad_table_add },
+
+{ "row_rms_bf16", "row_rms", "elem",
+  "each row's root-mean-square as a value, for a caller that scales by it instead of dividing "
+  "by it: one workgroup a row",
+  "any M, row pitches honoured; n a multiple of 8",
+  "bf16 x, f32 s, fp32 sum of squares",
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,
+  ROW(cGenRows8), NOTUNE,
+  nullptr, nullptr, r4d_rad_row_rms },
 
 { "chan_stats_bf16", "chan_stats", "elem",
   "a VAE latent through its per-channel statistics (running mean and variance, or mean and std)",
