@@ -891,6 +891,18 @@ struct Config {
     std::string download_dir;          /* where a repo id is fetched to; empty = the XDG cache */
     std::string model_revision;        /* --model-revision: the hub revision a repo id fetches;
                                           empty = the repo's moving default branch */
+    /* --loop-adapter: the Looped-Qwen3.8-Flash-Next adapter -- a directory holding
+     * ckpt_final.json and ckpt_final.safetensors, or that file itself. Not a --lora adapter:
+     * its factors are indexed by which pass through the looped core is running, so the one slot
+     * a step carries cannot express them, and nothing swaps them per request. Empty is off, and
+     * it is what turns the feature off: the pass count reads the adapter's checkpoint for its
+     * core, so a count with no adapter names a loop nothing was loaded for. */
+    std::string loop_adapter;
+    /* --loop-passes T: passes through the looped core. 1 is not off -- the adapter's coda LoRAs
+     * on the layers past the loop apply with no extra pass -- and 8 is the ceiling the published
+     * checkpoint sets, its conditioning tensors being [max_passes - 1, ...]. The loader re-reads
+     * that extent from the sidecar, so this bound is only what the command line may ask for. */
+    int      loop_passes = 1;
     std::string radiance_home;
     std::vector<std::string> kernel_hierarchy;   /* ordered; first wins */
 

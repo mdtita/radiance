@@ -14,6 +14,7 @@
 
 #include "rad_core.h"
 #include "diag/diag.h"
+#include "fleet/config.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -532,6 +533,62 @@ TEST(a_numeric_flag_refuses_what_is_not_a_number) {
     CHECK_EQ(c.n_spec, 3);
 }
 
+/* The looped adapter is a second model source, so it is read the way one is: a directory or the
+ * .safetensors file itself, and unset means nothing of it is loaded. Its pass count is bounded by
+ * the conditioning tensors' extent, and 1 is a served depth rather than the off state -- the coda
+ * LoRAs past the loop apply at 1 -- so the adapter, not the count, is the switch. */
+TEST(the_loop_adapter_is_a_model_source_and_its_passes_are_one_to_eight) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.loop_adapter.empty());
+    CHECK_EQ(d.loop_passes, 1);
+    Config c;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop" }, &c), RAD_OK);
+    CHECK_EQ(c.loop_adapter, std::string("/m/loop"));
+    CHECK_EQ(c.loop_passes, 1);                 /* loaded, no extra pass, still not off */
+    Config f;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop/ckpt_final.safetensors", "--loop-passes", "8" },
+                   &f), RAD_OK);
+    CHECK_EQ(f.loop_adapter, std::string("/m/loop/ckpt_final.safetensors"));
+    CHECK_EQ(f.loop_passes, 8);
+    Config one;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "1" }, &one), RAD_OK);
+    CHECK_EQ(one.loop_passes, 1);
+    CHECK_EQ(one.given.at("--loop-passes"), std::string("command line"));
+    {
+        LogGuard lg;
+        /* 0 is no pass at all, and past 8 the checkpoint has no conditioning row to read. */
+        for (const char* bad : { "0", "9", "70", "-1", "8x", "12k", "1.5", "high", "" }) {
+            Config e;
+            CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", bad }, &e),
+                     RAD_E_INVAL);
+        }
+        /* A pass count names a looped core, and only the adapter loads one -- at any depth, 1
+         * included, since at 1 it is the adapter that applies the coda LoRAs. */
+        for (const char* t : { "1", "2", "8" }) {
+            const std::string log = stderr_of([&] { parse_fresh({ "--loop-passes", t }); });
+            CHECK(has(log, "--loop-passes"));
+            CHECK(has(log, "--loop-adapter"));
+        }
+    }
+    /* The YAML keys exist exactly because the flags do (the loader reads the table for its names),
+     * so a fleet may carry the adapter and its depth per model. */
+    fleet::FleetConfig fc;
+    CHECK_EQ(fleet::parse("models:\n  a:\n    model: /m/a.rad\n"
+                          "    loop-adapter: /m/loop\n    loop-passes: 3\n"
+                          "  b:\n    model: /m/b.rad\n", "fleet.yaml", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    CHECK_EQ(fc.models[0].cfg.loop_adapter, std::string("/m/loop"));
+    CHECK_EQ(fc.models[0].cfg.loop_passes, 3);
+    CHECK_EQ(fc.models[0].cfg.given.at("--loop-adapter"), "models.a.loop-adapter");
+    CHECK(fc.models[1].cfg.loop_adapter.empty());
+    CHECK_EQ(fc.models[1].cfg.loop_passes, 1);
+    /* Depth without the adapter is the same refusal through the file. */
+    fleet::FleetConfig bad;
+    CHECK(fleet::parse("models:\n  a:\n    model: /m/a.rad\n    loop-passes: 2\n", "fleet.yaml",
+                       &bad) != RAD_OK);
+}
+
 /* --prefill-interleave is a step count, off by default and at most 64. */
 TEST(prefill_interleave_takes_a_step_count_up_to_64) {
     Config d;
@@ -645,6 +702,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
     static const std::map<std::string, std::vector<std::string>> v = {
         { "--model", { "/m/y.rad" } }, { "--download-dir", { "/d" } },
         { "--model-revision", { "v1.2" } },
+        { "--loop-adapter", { "/m/loop" } },
+        { "--loop-passes", { "3", "--loop-adapter", "/m/loop" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
         { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
@@ -1803,6 +1862,41 @@ TEST(spec_ngram_sets_the_window_and_refuses_another) {
     CHECK_EQ(g.spec_ngram_min, 1);
     CHECK_EQ(g.spec_ngram_max, 8);
     CHECK_EQ(g.n_spec, -1);              /* the range alone changes no window */
+}
+
+/* More than one pass through the looped core and a speculative window are not served together yet
+ * (Q-5b): a pass is a whole forward of the core, and the verify row of a window has no pass to
+ * belong to. One pass is the plain run, so the trunk's own window stays; and `auto` is not a window
+ * the line asked for -- it resolves once the container is open, which is where that pairing is
+ * refused, so the parse lets it through. */
+TEST(loop_passes_above_one_refuse_a_speculative_window_the_line_named) {
+    {
+        LogGuard lg;
+        const std::string log = stderr_of([&] {
+            return parse_fresh({ "--loop-adapter", "/m/loop", "--loop-passes", "2",
+                                 "--num-speculative-tokens", "5" });
+        });
+        CHECK(has(log, "--loop-passes"));
+        CHECK(has(log, "--num-speculative-tokens"));
+        CHECK(has(log, "speculative decoding is not yet supported"));
+    }
+    CHECK_EQ(parse_fresh({ "--loop-adapter", "/m/loop", "--loop-passes", "8",
+                           "--num-speculative-tokens", "1" }), RAD_E_INVAL);
+    Config one;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "1",
+                     "--num-speculative-tokens", "5" }, &one), RAD_OK);
+    CHECK_EQ(one.n_spec, 5);
+    Config off;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3",
+                     "--num-speculative-tokens", "0" }, &off), RAD_OK);
+    CHECK_EQ(off.n_spec, 0);
+    Config deep;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3" }, &deep), RAD_OK);
+    CHECK_EQ(deep.n_spec, -1);           /* unsaid, so unsaid here too */
+    Config auto_spec;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3",
+                     "--num-speculative-tokens", "auto" }, &auto_spec), RAD_OK);
+    CHECK_EQ(auto_spec.n_spec, -1);
 }
 
 /* --gpu-headroom is an alias for --gpu-headroom-mib; both set the same field. */

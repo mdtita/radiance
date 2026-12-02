@@ -58,8 +58,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 46 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 46, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 47 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 47, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -225,20 +225,42 @@ TEST(the_span_pass_field_is_appended_past_the_build_contexts_end) {
 }
 
 /* ABI 44: the prompt-lookup head-off flag takes span_pass_step's tail padding; the expert split
- * and the DSpark walk sit past the old 208-byte end. ABI 46 appends kv_host_tokens at 224. */
+ * and the DSpark walk sit past the old 208-byte end. ABI 46 appends kv_host_tokens at 224, and ABI
+ * 47 the looped core's adapter description at 232 -- null with --loop-adapter unset, so a plugin
+ * built against the 232-byte context reads nothing and declares what it declares today. */
 TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, draft_head_off), (size_t)204);
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)232);
+    CHECK_EQ(offsetof(RadBuildCtx, loop_adapter), (size_t)232);
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
 }
 
-/* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape
- * (the probe keeps its 128 bytes); the batch's cut and bounds sit past its old end. */
+/* ABI 47: the looped core's adapter reaches declare as its shape alone -- the factors are not in the
+ * ABI, so nothing here is a pointer. Its fields tile the 88 bytes with no hole (the row-list test
+ * checks that), and the double lands where the ten int32s before it leave an eight-byte boundary. */
+TEST(the_loop_adapter_description_is_the_shape_only) {
+    CHECK_EQ(offsetof(RadLoopAdapter, core_start), (size_t)0);
+    CHECK_EQ(offsetof(RadLoopAdapter, core_len), (size_t)8);
+    CHECK_EQ(offsetof(RadLoopAdapter, num_passes), (size_t)20);
+    CHECK_EQ(offsetof(RadLoopAdapter, coda_lora_rank), (size_t)40);
+    CHECK_EQ(offsetof(RadLoopAdapter, lora_alpha), (size_t)48);
+    CHECK_EQ(offsetof(RadLoopAdapter, coda_lora_layers), (size_t)56);
+    CHECK_EQ(offsetof(RadLoopAdapter, n_coda_layers), (size_t)68);
+    CHECK_EQ(offsetof(RadLoopAdapter, digest), (size_t)72);
+    CHECK_EQ(offsetof(RadLoopAdapter, skipped_dflash_bridges), (size_t)80);
+    CHECK_EQ(sizeof(RadLoopAdapter), (size_t)88);
+}
+
+/* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
+ * the batch's cut and bounds sit past its old end. ABI 47 appends the looped core's capability bit
+ * past that padding, so the probe is 136 bytes and a plugin built against the 128-byte one reads
+ * nothing there, which is the answer (no architecture in this tree sets it yet). */
 TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, ckpt_snap_ok), (size_t)124);
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)128);
+    CHECK_EQ(offsetof(RadArchProbe, loop_adapter_ok), (size_t)128);
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)136);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);

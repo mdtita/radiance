@@ -336,6 +336,24 @@ typedef struct RadBuildCtx {
      *
      * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
     int64_t  kv_host_tokens;
+
+    /* ---- appended in ABI 47 (a looped-core adapter's shape) */
+    /* A looped-core adapter loaded from `--loop-adapter DIR`, or null.
+     *
+     * Null is the zero-regression condition: with the flag unset the engine loads nothing and this
+     * field is null, which means the plugin declares nothing extra and the recorded graph is
+     * byte-identical to the one recorded before this field existed. Nonzero describes an adapter
+     * the engine has read and validated; it carries its shape only (RadLoopAdapter), not its
+     * factors, so a plugin that reads it and declares nothing for it still computes what it computes
+     * without one.
+     *
+     * The engine owns the adapter, holds it as a member for the life of the process, and read it at
+     * bringup, before any rank declared, so a bad path or a refused sidecar failed there rather than
+     * at the first token. The plugin only reads the description, and only during declare: like
+     * `cvec` above, the pointer must not be kept past the call.
+     *
+     * Trailing and zero-defaulted, so a plugin built against the older struct is unchanged. */
+    const struct RadLoopAdapter* loop_adapter;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
@@ -381,6 +399,58 @@ typedef struct RadControlVector {
     int64_t      n_embd;
     int64_t      n_layers;
 } RadControlVector;
+
+/* ================================================================== looped-core adapter */
+/* The shape of a looped-core adapter: `--loop-adapter DIR` names the `ckpt_final.json` plus
+ * `ckpt_final.safetensors` pair the engine reads once at bringup (core/loop/loop_adapter.h) and owns
+ * for the life of the process. The plugin only reads this description, and only during declare: the
+ * pointer is to one held as an engine member, so it must not be kept past the call, exactly like the
+ * control vector's table above.
+ *
+ * The factors themselves are not here -- this says nothing about tensor bytes on purpose. Its job is
+ * that the plugin can see the shape of the thing: which layers the looped core spans, how deep it is
+ * served, at what ranks its factors are cut, and how many core steps and coda layers the catalogue
+ * actually holds. A plugin therefore declares the buffers a serve at this shape needs, and refuses a
+ * checkpoint whose shape it cannot serve, in the same place it refuses any other shape it cannot
+ * serve. The factors are uploaded by a later stage, and a plugin that reads this view and declares
+ * nothing extra for it computes exactly what it computes with `RadBuildCtx::loop_adapter` null --
+ * which is what makes the flag safe to ship before the kernels that read the factors exist.
+ *
+ * The counts are derived from the catalogue, not from the sidecar's prose, so a checkpoint carrying a
+ * different mix fails the plugin's own declare against numbers that describe the file rather than a
+ * config the file does not match. `digest` is the loader's FNV-1a over the sidecar text, the
+ * safetensors header and every tensor's name and shape: one value for the exact bytes, stable across
+ * runs, paths and load order, so a plugin can key per-adapter state on it and know that two loads
+ * agreeing on it are the same adapter. */
+typedef struct RadLoopAdapter {
+    /* The looped core is model layers [core_start, core_end), run `num_passes` passes deep. Pass 0
+     * runs the base weights alone; passes 1..num_passes-1 add the workspace entry and the per-step
+     * mixers, whose factors are conditioned on which pass is running -- which is why the adapter is
+     * a table of its own rather than one `RadBatch::lora_slot` per step. */
+    int32_t  core_start;
+    int32_t  core_end;
+    int32_t  core_len;             /* core_end - core_start */
+    int32_t  max_passes;           /* conditioning extent + 1: the [max_passes-1, ...] pass slots */
+    int32_t  t_max;                /* -1 uncapped (the sidecar's null), else the pass cap */
+    int32_t  num_passes;           /* the depth being served (--loop-passes), never the file's */
+    int32_t  entry_rank;           /* workspace_entry factors: [rank, K] then [K, rank] */
+    int32_t  mixer_rank;           /* the per-core-step cross-pass mixer, same shape family */
+    int32_t  lora_rank;
+    int32_t  router_lora_rank;
+    int32_t  coda_lora_rank;
+    double   lora_alpha;           /* scale is alpha / rank, never alpha / sqrt(rank) */
+    int32_t  coda_lora_layers;     /* LoRA'd layers from core_end; layers past it carry nothing */
+    /* What the catalogue holds, counted by the loader: core steps whose block is the recurrent
+     * (gated delta-net) form, core steps whose block is the sparse-attention form, and the coda
+     * layers past the core. */
+    int32_t  n_core_gdn_steps;
+    int32_t  n_core_qsa_steps;
+    int32_t  n_coda_layers;
+    uint64_t digest;               /* the adapter's identity, above */
+    /* Nonzero when the checkpoint's dflash bridge tensors were left out on purpose (this build
+     * drafts with the MTP head and nothing reads them). The plugin declares no buffers for them. */
+    int32_t  skipped_dflash_bridges;
+} RadLoopAdapter;
 
 /* ================================================================== weights */
 /* Access class, declared per weight because only the architecture plugin knows it. It tells the
@@ -1869,6 +1939,15 @@ typedef struct RadArchProbe {
      * rather than ending the chunk there and running the rows past it as a step of their own.
      * Zero keeps that step. */
     int32_t ckpt_snap_ok;
+
+    /* ---- appended in ABI 47 (a looped-core adapter) */
+    /* Nonzero when the plugin honours RadBuildCtx::loop_adapter for this model: it reads the
+     * adapter's shape at declare and its kernels use its factors. --loop-adapter on an architecture
+     * that leaves it 0 is refused at startup with the architecture named, rather than ignored.
+     * Every architecture in this tree leaves it zero, and none needs to change for that: a probe is
+     * a zero-initialised object at every call site, so a trailing field reads 0 whatever the plugin's
+     * probe body writes into the fields it knows. */
+    int32_t loop_adapter_ok;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

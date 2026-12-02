@@ -171,6 +171,16 @@ set(RAD_TEST_CPU_BUDGET_device_test 30)  # on a card, the paging and remap cases
 set(RAD_TEST_CPU_BUDGET_deepseek41_test 10)  # DeepSeek-V4.1's caches declared at bf16 and fp8, one and three ranks
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_museglimmer_test 10)  # Muse Glimmer's trunk and tower graphs and steps: ~2 s built by GCC 14
+# loop_adapter_test needs no entry in the RAD_TESTS_* lists above: it links rad_core (the loader is
+# in it), so the *_test.cpp glob registers it through rad_unit_test as `unit`, and the end of this
+# file adds `fast`. What it does need is the budget. Its negative fixtures carry one core step, but
+# every fixture that must load carries the whole published grammar -- 863 tensors. Their data is a
+# sparse hole, so the fixture costs its header on disk and the load costs the 281 MB host block the
+# header declares, five times over (t_max, skipped(), and two digest loads of the same files), plus
+# the published checkpoint itself when $RAD_LOOP_ADAPTER_REF or /tmp/looped-adapter-ref holds it.
+# Not yet measured: core/loop/loop_adapter.cpp was still landing as this was written, so tighten it
+# to the first real run's figure.
+set(RAD_TEST_CPU_BUDGET_loop_adapter_test 30)
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.

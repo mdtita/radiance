@@ -38,6 +38,7 @@
 #include "format/table_share.h"
 #include "lora/adapter.h"
 #include "lora/slots.h"
+#include "loop/loop_adapter.h"   /* --loop-adapter: the looped core's adapter catalogue */
 #include "fleet/broker.h"
 #include "place/expert_restore.h"
 
@@ -1043,6 +1044,17 @@ private:
      * POST /admin/control-vector). Atomic: the server's admin thread writes it while
      * request threads read it; nothing about the graph changes with it. */
     std::atomic<bool>              cvec_default_{false};
+    /* ---- the looped core's adapter (--loop-adapter; core/loop/loop_adapter.h), the same shape of
+     * feature as the control vector above: read once at bringup before any rank declares, owned by
+     * the engine, and handed to every declare as a description the plugin only reads.
+     * `loop_adapter_` holds the host-side catalogue for the life of the process and
+     * `loop_adapter_view_` is the plain-value description of it; build_ctx hands out the view's
+     * address, so both must outlive every declare call, which is why neither is a bringup local.
+     * Both stay empty
+     * and zero when the flag is unset, which is every configuration that exists today: nothing is
+     * read, nothing is allocated, and RadBuildCtx::loop_adapter stays null. */
+    rad::loop::Adapter               loop_adapter_;
+    RadLoopAdapter                   loop_adapter_view_{};
     std::vector<std::string> env_set_;   /* the RADIANCE_* names set when the engine was made */
     bool        report_printed_ = false;
     /* Runtime device identity (PCI address, name, integrated flag, runtime version), read once in

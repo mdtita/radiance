@@ -1148,6 +1148,13 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     if (cvec_.loaded() && rank >= 0 && rank < (int) cvec_views_.size() &&
         cvec_views_[(size_t) rank].dir)
         bc.cvec = &cvec_views_[(size_t) rank];
+    /* The looped core's adapter, when one was loaded at bringup: its shape only, never its factors,
+     * and read during declare only (the engine owns it for the process's life). A catalogue that
+     * loaded carries tensors -- the loader refuses one whose families it cannot map -- so that is the
+     * test for one. With --loop-adapter unset, which is every configuration that runs today, the
+     * pointer stays null: a plugin then declares nothing extra and the graph is byte-identical to the
+     * one recorded before this field existed. */
+    if (loop_adapter_.tensor_count() > 0) bc.loop_adapter = &loop_adapter_view_;
     return bc;
 }
 
@@ -1667,6 +1674,95 @@ int Engine::declare() {
         }
     } else {
         cvec_default_.store(false);
+    }
+
+    /* The looped core's adapter (--loop-adapter, core/loop/loop_adapter.h) is read here, beside the
+     * control vector and for the same reason: a plugin learns of it only from RadBuildCtx, so it must
+     * be in hand before any rank declares, and one whose path is wrong or whose sidecar the loader
+     * refuses has to fail now, with the loader's own message naming the file or tensor, rather than at
+     * the first token with a graph that declared the wrong shapes. With the flag unset -- every
+     * configuration that runs today -- nothing here reads a file, allocates, or takes a path that
+     * changes what a rank declares: the view stays zero, RadBuildCtx::loop_adapter stays null, and the
+     * recorded graph is the one recorded before the field existed.
+     *
+     * An architecture whose plugin has not said it honours an adapter
+     * (RadArchProbe::loop_adapter_ok) is refused before its directory is opened. qwen4exp_fp8 declares
+     * no adapter buffers and no kernel reads its factors yet, so on today's tree every --loop-adapter
+     * run ends at this refusal; refusing the flag rather than ignoring it is what makes it safe to
+     * ship ahead of the kernels. */
+    if (!cfg_.loop_adapter.empty()) {
+        if (!arch_probe_.loop_adapter_ok) {
+            RAD_ERR("--loop-adapter %s: architecture '%s' does not yet support a looped-core adapter: "
+                    "the '%s' plugin declares no adapter buffers", cfg_.loop_adapter.c_str(),
+                    meta_.arch_id ? meta_.arch_id : "?", plugins_.arch_plugin.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        /* Supervisor's Q-5b: the extra passes are a loop inside one step, and a step whose rows are
+         * speculative drafts cannot be replayed -- a draft rejected at position k would have to rewind
+         * every pass past k as well. Checked against the resolved depth, not the flag: `auto` settles
+         * to the drafter's own operating point above and --draft-suffix widens the window again, so a
+         * container that carries a head is refused even when no depth was named. One pass runs the
+         * core once and needs nothing of the kind. */
+        if (cfg_.loop_passes > 1 && cfg_.n_spec > 0) {
+            RAD_ERR("--loop-passes %d: this deployment speculates at a resolved depth of %d, and a "
+                    "looped core's extra passes cannot be verified against a rejected draft; serve one "
+                    "pass (--loop-passes 1) or no speculation (--num-speculative-tokens 0)",
+                    cfg_.loop_passes, cfg_.n_spec);
+            return RAD_E_UNSUPPORTED;
+        }
+        std::string why;
+        if (loop_adapter_.load(cfg_.loop_adapter, cfg_.loop_passes, &why) != RAD_OK) {
+            RAD_ERR("--loop-adapter %s: %s", cfg_.loop_adapter.c_str(), why.c_str());
+            loop_adapter_ = rad::loop::Adapter{};
+            return RAD_E_INVAL;
+        }
+        /* The plugin's view of the catalogue: values, not pointers, because a plugin reads the shape
+         * at declare and the factors themselves are not uploaded yet (a later stage moves them, and
+         * then they ride the buffers this shape sizes). */
+        const rad::loop::LoopConfig& lc = loop_adapter_.config();
+        loop_adapter_view_              = RadLoopAdapter{};
+        loop_adapter_view_.core_start   = lc.core_start;
+        loop_adapter_view_.core_end     = lc.core_end;
+        loop_adapter_view_.core_len     = lc.core_len();
+        loop_adapter_view_.max_passes   = lc.max_passes;
+        loop_adapter_view_.t_max        = lc.t_max;
+        loop_adapter_view_.num_passes   = lc.num_passes;
+        loop_adapter_view_.entry_rank   = lc.entry_rank;
+        loop_adapter_view_.mixer_rank   = lc.mixer_rank;
+        loop_adapter_view_.lora_rank    = lc.lora_rank;
+        loop_adapter_view_.router_lora_rank = lc.router_lora_rank;
+        loop_adapter_view_.coda_lora_rank   = lc.coda_lora_rank;
+        loop_adapter_view_.lora_alpha       = lc.lora_alpha;
+        loop_adapter_view_.coda_lora_layers = lc.coda_lora_layers;
+        loop_adapter_view_.n_core_gdn_steps = loop_adapter_.n_core_gdn_steps();
+        loop_adapter_view_.n_core_qsa_steps = loop_adapter_.n_core_qsa_steps();
+        loop_adapter_view_.n_coda_layers    = loop_adapter_.n_coda_layers();
+        loop_adapter_view_.digest           = loop_adapter_.digest();
+        loop_adapter_view_.skipped_dflash_bridges = loop_adapter_.skipped().empty() ? 0 : 1;
+        /* The one part of the published checkpoint this build reads and deliberately does not load
+         * (Q-4). qwen4exp drafts with the MTP head, so there is no tap drafter these bridges could
+         * feed, and nothing in either reference implementation reads them either; refusing would make
+         * a published checkpoint unserveable here for a reason the operator cannot act on. */
+        if (!loop_adapter_.skipped().empty())
+            RAD_WARN("adapter carries DFlash bridges; qwen4exp drafts with MTP; skipping bridge "
+                     "tensors: %zu of them, first %s",
+                     loop_adapter_.skipped().size(), loop_adapter_.skipped().front().c_str());
+
+        RAD_INFO("looped core: %s -- layers %d..%d served at %d pass(es), t_max %s, %d conditioning "
+                 "slot(s); %d core step(s), %d recurrent and %d sparse-attention, then %d coda "
+                 "layer(s); ranks entry %d, mixer %d, lora %d/%d/%d at alpha %.1f; %zu tensor(s), "
+                 "digest %016llx",
+                 loop_adapter_.path().c_str(), lc.core_start, lc.core_end, lc.num_passes,
+                 lc.t_max < 0 ? "uncapped" : "capped", lc.max_passes,
+                 loop_adapter_.n_core_gdn_steps() + loop_adapter_.n_core_qsa_steps(),
+                 loop_adapter_.n_core_gdn_steps(),
+                 loop_adapter_.n_core_qsa_steps(), loop_adapter_.n_coda_layers(), lc.entry_rank,
+                 lc.mixer_rank, lc.lora_rank, lc.router_lora_rank, lc.coda_lora_rank,
+                 lc.lora_alpha, loop_adapter_.tensor_count(),
+                 (unsigned long long) loop_adapter_.digest());
+        decide("looped core", loop_adapter_.path(),
+               "--loop-adapter: the plugin declares its buffers from the adapter's shape at declare; "
+               "the factors reach the card with the kernels that read them");
     }
 
     /* --expert-profile, read before the declare: the planner ranks residency by it, and a plugin

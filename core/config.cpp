@@ -49,6 +49,16 @@ static const Flag g_flags[] = {
                                         "$XDG_CACHE_HOME/radiance/hf, else ~/.cache/radiance/hf" },
     { "--model-revision",     "REV",    "the hub revision -- a branch, tag, full commit sha or refs/pr/N --\n"
                                         "a repo id is fetched at; default the repo's moving main branch" },
+    { "--loop-adapter",       "PATH",   "the Looped-Qwen3.8-Flash-Next adapter: a directory holding\n"
+                                        "ckpt_final.json and ckpt_final.safetensors, or the\n"
+                                        ".safetensors file itself. Unset -- the default -- loads no\n"
+                                        "looped adapter, and with it the coda LoRAs the adapter\n"
+                                        "carries on the layers past the loop are not served" },
+    { "--loop-passes",        "N",      "passes T through the looped core, 1 to 8; needs\n"
+                                        "--loop-adapter. The adapter conditions its mixers on the pass,\n"
+                                        "and its tensors hold max_passes - 1 of them, so 8 is the\n"
+                                        "ceiling and the loader re-reads it from the sidecar. 1, the\n"
+                                        "default, takes no extra pass and still serves the adapter" },
     { "--radiance-home",      "DIRS",   "where kernels/, architectures/ and quantizers/ live; several\n"
                                         "homes separated by ':' are searched in order, the first winning" },
     { "--kernels",            "LIST",   "the kernel libraries to use, separated by ',' or ':', first wins; unnamed ones are not loaded. Default: every library found" },
@@ -731,6 +741,11 @@ int config_parse(int argc, char** argv, Config* c) {
         else if (S("--model"))                 { if (!(v = need(i))) return RAD_E_INVAL; c->model = v; }
         else if (S("--download-dir"))          { if (!(v = need(i))) return RAD_E_INVAL; c->download_dir = v; }
         else if (S("--model-revision"))        { if (!(v = need(i))) return RAD_E_INVAL; c->model_revision = v; }
+        else if (S("--loop-adapter"))          { if (!(v = need(i))) return RAD_E_INVAL; c->loop_adapter = v; }
+        /* 8 is the published checkpoint's max_passes; the loader reads the real extent from the
+         * sidecar's conditioning tensors and refuses a T past it, so this bound is the catalogue's,
+         * not a licence to ask for more than one checkpoint can answer. */
+        else if (S("--loop-passes"))           { if (!num(1, 8, &c->loop_passes)) return RAD_E_INVAL; }
         else if (S("--radiance-home"))         { if (!(v = need(i))) return RAD_E_INVAL; c->radiance_home = v; }
         else if (S("--kernels"))               { if (!(v = need(i))) return RAD_E_INVAL; c->kernel_hierarchy = rad_split_kernel_list(v); }
         else if (S("--tp"))                    { if (!num(1, INT32_MAX, &c->tp)) return RAD_E_INVAL; }
@@ -1588,6 +1603,27 @@ int config_parse(int argc, char** argv, Config* c) {
         c->n_spec = c->spec_ngram;
     }
 
+    /* The looped adapter is the feature's switch and the pass count is its depth: T reads the
+     * adapter's own core, so a count with no adapter counts passes through nothing. 1 is a served
+     * depth, so even that one needs the adapter. */
+    if (c->given.count("--loop-passes") && c->loop_adapter.empty()) {
+        RAD_ERR("--loop-passes %d with --loop-adapter unset: the passes run through the looped core "
+                "of the adapter's checkpoint, and none is loaded; give --loop-adapter PATH, or "
+                "leave --loop-passes out", c->loop_passes);
+        return RAD_E_INVAL;
+    }
+    /* More than one pass and a speculative window do not go together yet (supervisor Q-5b): the
+     * verify step carries one sequence's rows in pass order, not a window of candidates per pass.
+     * Only a window named on the line is refused here -- `auto` resolves once the container is
+     * open, and startup refuses that pairing where the plugin reports one. */
+    if (c->loop_passes > 1 && c->given.count("--num-speculative-tokens") && c->n_spec > 0) {
+        RAD_ERR("--loop-passes %d with --num-speculative-tokens %d: speculative decoding is not yet "
+                "supported with more than one pass through the looped core; give "
+                "--num-speculative-tokens 0, or keep --loop-passes at 1",
+                c->loop_passes, c->n_spec);
+        return RAD_E_INVAL;
+    }
+
     /* KL mode: exactly one direction, each with the inputs it reads. */
     if (!c->kld_record.empty() && !c->kld_ref.empty()) {
         RAD_ERR("--kld-record writes a reference and --kld-ref scores against one; give one");
@@ -1841,6 +1877,8 @@ const ShowRow kShow[] = {
     { "--model",              [](const Config& c) { return c.model; } },
     { "--download-dir",       [](const Config& c) { return or_none(c.download_dir, "the XDG cache (~/.cache/radiance/hf)"); } },
     { "--model-revision",     [](const Config& c) { return or_none(c.model_revision, "the repo's main branch"); } },
+    { "--loop-adapter",       [](const Config& c) { return or_none(c.loop_adapter, "off"); } },
+    { "--loop-passes",        [](const Config& c) { return num(c.loop_passes); } },
     { "--radiance-home",      [](const Config& c) { return c.radiance_home; } },
     { "--kernels",            [](const Config& c) {
           std::string s;
