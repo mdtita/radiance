@@ -179,6 +179,15 @@ struct Model {
     int64_t n_rot = 0;
 
     rad_kvgroup kv_full = 0, kv_state = 0, kv_conv = 0;
+    /* One full attention cache per pass after the first, index 0 for pass 1, empty unless the step
+     * runs a looped core. The two ops are the pass's own attention and store, declared with the
+     * group so it has a consumer and issued by the pass loop (declare). */
+    struct PassCache {
+        rad_kvgroup kv       = 0;
+        rad_op      op_attn  = 0;
+        rad_op      op_store = 0;
+    };
+    std::vector<PassCache> kv_pass;
     /* PLE lives on exactly one layer; -1 when the checkpoint has none or this build does not
      * declare that layer. */
     PleLayer    ple;
@@ -1638,6 +1647,103 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     } else if (nextn > 0) {
         rad_note(b, "the checkpoint's `mtp.` head is not loaded: this deployment does not "
                     "speculate");
+    }
+
+    /* ---- one attention cache per looped pass, for an adapter running T > 1 passes.
+     *
+     * A pass reads the attention history the pass before it wrote, so the passes of a looped core
+     * cannot share `kv_attn`: pass p's store would land on the rows pass p + 1 is about to read.
+     * Every pass after the first therefore gets its own full group, declared exactly as `kv_attn`
+     * is and bound to exactly the attention layers inside [core_start, core_end), so a pass's rows
+     * land in pages nothing else indexes (`kv_draft` in arch/common/rad_arch.h is the same shape
+     * of second cache).
+     *
+     * Last, after every group the trunk, the PLE layer, the indexer and the MTP head declare:
+     * rad_decl_kv_group numbers groups by insertion order, so a group inserted earlier renumbers
+     * every handle after it and moves every RAD_KV(group, layer) operand that names one. Being last
+     * moves nothing. Before the vision tower, for the other order's reason: these two ops read the
+     * trunk's shared attention activations, and after the tower they would hold those buffers live
+     * across the encoder, whose activations share the arena with everything above.
+     *
+     * Each group is followed immediately by its own `attn_paged` and then its `kv_store`, in that
+     * order and for the same reason the attention block gives: a group's block size is read back
+     * off the first op that consumes it, and the builder asks every paged group for it when it
+     * finishes, so a group declared with no attention op after it fails the build with "no op that
+     * reads this group has been declared yet" (Builder::finish_kv_groups, core/build/rad_builder).
+     * Nothing issues these two yet: the pass loop is the next stage, and with it the rows they are
+     * issued at. No ceiling on T here either: what a pass costs is a pool the block manager sizes
+     * against the memory this deployment has, which is where an impossible T belongs. */
+    if (const RadLoopAdapter* la = ctx->loop_adapter; la != nullptr && la->num_passes > 1) {
+        const int64_t lo = la->core_start, hi = la->core_end;
+        if (lo < 0 || lo >= hi || hi > g.n_layer) {
+            fprintf(stderr, "radiance: qwen4exp: the adapter loops layers [%lld, %lld) and this "
+                            "deployment declares %lld of them; the looped window has to be inside "
+                            "the model\n", (long long)lo, (long long)hi, (long long)g.n_layer);
+            return RAD_E_UNSUPPORTED;
+        }
+        std::vector<int> looped;
+        for (int64_t l = lo; l < hi; ++l)
+            if (is_full_attention(l, interval)) looped.push_back((int)l);
+        if (looped.empty()) {
+            fprintf(stderr, "radiance: qwen4exp: --loop-passes %d asks for %d attention caches of "
+                            "their own, but the looped window is layers [%lld, %lld) and at "
+                            "full_attention_interval %lld every layer in it is a delta-net layer; "
+                            "there is no attention history here for a pass to keep to itself\n",
+                    la->num_passes, la->num_passes - 1, (long long)lo, (long long)hi,
+                    (long long)interval);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The parameters come from a layer the loop actually runs, so the per-pass op is that
+         * layer's own attention op: the same page size, the same sparse row budget. */
+        const AttnGatedQ& core = m.layers[(size_t) looped.front()].attn;
+        m.kv_pass.assign((size_t) (la->num_passes - 1), Model::PassCache{});
+        for (int p = 1; p < la->num_passes; ++p) {
+            Model::PassCache& pc = m.kv_pass[(size_t) (p - 1)];
+            RadKVGroupDecl fd{};
+            fd.kind      = RAD_KV_FULL;
+            fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+            fd.n_head_kv = g.n_head_kv;
+            fd.head_dim  = g.head_dim;
+            pc.kv = rad_decl_kv_group(b, nm.f("kv_attn_p%d", p), &fd);
+            if (!pc.kv) return RAD_E_INVAL;
+            for (const int l : looped) RAD_ARCH_TRY(rad_bind_layer_kv(b, l, pc.kv));
+            /* As for `kv_attn`: a rank with no attention heads keeps no cache for them either. */
+            if (g.attn_zero) RAD_ARCH_TRY(rad_kv_group_zero(b, pc.kv));
+            pc.op_attn = RAD_OP(b, "attn_paged",
+                        RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
+                                   RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
+                                   RAD_INT("causal", 1), RAD_INT("window", 0),
+                                   RAD_INT("n_head", g.n_head),
+                                   RAD_INT("block_size",
+                                           core.kv_block > 0 ? core.kv_block
+                                                             : (int64_t) RAD_KV_BLOCK),
+                                   RAD_INT("max_seqs", (core.qsa_sel && core.qsa_sequ)
+                                                         ? core.qsa_rows() : g.max_seqs),
+                                   RAD_INT("max_ctx", g.max_ctx),
+                                   RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                        RAD_NOWEIGHTS);
+            /* The same read set the layer's own attention declares, selection included: these rows
+             * read the indexer's page list as a sparse pass, and a buffer an op reads has to be
+             * declared as its or the arena may have taken its bytes (rad_block_attn_gated_q.h). */
+            if (pc.op_attn) {
+                const rad_buf rd[4] = { m.b_q, core.qsa_sel, core.qsa_sequ, core.qsa_nsel };
+                rad_op_reads(b, pc.op_attn, rd,
+                             (core.qsa_sel && core.qsa_sequ) ? (core.qsa_nsel ? 4 : 3) : 1);
+                rad_op_writes(b, pc.op_attn, &m.a_attn.x, 1);
+            }
+            pc.op_store = rw(b, RAD_OP(b, "kv_store",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                        RAD_INT("head_dim", g.head_dim),
+                                        RAD_INT("n_head_kv", g.n_head_kv),
+                                        RAD_INT("block_size", rad_kv_block_size(b, pc.kv)),
+                                        RAD_STR("kv_dtype", g.kv_dtype)),
+                             RAD_NOWEIGHTS),
+                         { m.b_k, m.b_v }, {});
+        }
+        rad_note(b, "looped core: %d passes over layers [%lld, %lld]; each of the %d after the "
+                    "first keeps its own %zu-layer attention cache of %s %lld heads of %lld",
+                 la->num_passes, (long long) lo, (long long) hi, la->num_passes - 1,
+                 looped.size(), g.kv_dtype, (long long) g.n_head_kv, (long long) g.head_dim);
     }
 
     /* The vision tower, last: an encoder pass issues nothing else, so its activations share the

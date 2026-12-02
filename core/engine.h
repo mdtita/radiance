@@ -255,6 +255,10 @@ public:
      * on, 0 when off. Zero with no vector loaded, so a deployment without the feature hashes
      * exactly as before. */
     uint64_t cvec_salt_for(bool on) const { return on ? cvec_salt_ : 0; }
+    /* The value the block cache is keyed by for the looped core (PCBinding::loop_salt): the served
+     * pass count and the loaded adapter's digest together, 0 with no --loop-adapter. Derived at
+     * declare, where the adapter is loaded, so it is known before the first token. */
+    uint64_t loop_salt() const { return loop_salt_; }
 
 private:
     friend struct EngineBaseWeightsTestAccess;
@@ -1055,6 +1059,14 @@ private:
      * read, nothing is allocated, and RadBuildCtx::loop_adapter stays null. */
     rad::loop::Adapter               loop_adapter_;
     RadLoopAdapter                   loop_adapter_view_{};
+    /* What the prefix cache chains its block keys with while an adapter is loaded: the adapter's
+     * digest and `--loop-passes` mixed together, 0 with none. Derived at declare next to the load,
+     * from these two members, because either one alone would let a chain cross:
+     * passes 1..T-1 write their own attention history, so the KV behind a chain at one depth is not
+     * the KV a run at another depth expects, and a chain from one checkpoint is not a chain from
+     * another file with the same name. `cvec_salt_` above is the same mechanism for a feature that
+     * changes what a step computes rather than how often the core runs. */
+    uint64_t                       loop_salt_ = 0;
     std::vector<std::string> env_set_;   /* the RADIANCE_* names set when the engine was made */
     bool        report_printed_ = false;
     /* Runtime device identity (PCI address, name, integrated flag, runtime version), read once in

@@ -11494,3 +11494,56 @@ TEST(max_in_flight_caps_admission_live_without_evicting_running_sequences) {
     CHECK_EQ((int)f.sch.find(d)->state, (int)ReqState::Running);
     (void)c;
 }
+
+/* ================================================================== a looped core's state row
+ *
+ * --loop-adapter with --loop-passes T gives every stateful group one column per pass and no
+ * speculation at all, so the row the builder copies is T deep with nothing else changed. The pitch
+ * comes from the manager and never from the builder's own idea of a state row: a builder that
+ * assumed one column leaves every pass after the first continuing pass 0's stream, and a builder
+ * that used the speculation pitch writes past the row the manager handed it.
+ */
+
+TEST(a_state_row_of_one_column_per_loop_pass_reaches_every_build) {
+    /* The batch is where the manager's width becomes a stride the kernels index, and it is rebuilt
+     * every step: a step that carried the old one-column row, or a build kind that forgot to size
+     * the row at all, has pass 2 read pass 1's state and nothing in the step says so. */
+    Fixture f;
+    f.build(/*blocks=*/4096, /*states=*/64);
+    f.kv.sidx_width = 3;                 /* a manager with three per-pass copies */
+    f.cfg.loop_passes = 3;
+    f.cfg.n_spec = 0;                    /* a looped run never speculates */
+    CHECK_OK(f.start());
+    f.submit(40, 9);
+    f.submit(70, 200);
+    f.submit(17, 90);
+    int checked = 0, prefilled = 0, decoded = 0;
+    for (int step = 0; step < 80; ++step) {
+        if (step == 6) f.submit(33, 120);
+        if (step == 20) f.submit(90, 60);
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        const StepPlan& p = f.sch.plan();
+        if (b->phase == RAD_PHASE_PREFILL) ++prefilled;
+        if (b->phase == RAD_PHASE_DECODE) ++decoded;
+        for (int gi = 0; gi < b->n_kv_groups; ++gi) {
+            const RadKVGroupBatch& g = b->kv[gi];
+            if (f.kv.geom.g[(size_t)gi].paged) continue;
+            REQUIRE_EQ(g.state_index_pitch, (int64_t)3);
+            for (int64_t i = 0; i < b->n_seq; ++i) {
+                int32_t want[3] = { -2, -2, -2 };
+                CHECK_EQ(f.kv.state_index_row(p.e[(size_t)i].seq, gi, want, 3), 3);
+                for (int j = 0; j < 3; ++j) CHECK_EQ(g.state_index[i * 3 + j], want[j]);
+                CHECK(want[0] >= 0);
+                /* Three different columns, not one column written three times: a builder that
+                 * copied the first slot into every column matches a manager that repeated it, and
+                 * neither is a row of per-pass states. */
+                CHECK(want[1] != want[0] && want[2] != want[0] && want[2] != want[1]);
+                ++checked;
+            }
+        }
+        CHECK_OK(f.commit(5, 0));
+    }
+    CHECK(checked > 100);
+    CHECK(prefilled > 0 && decoded > 0);      /* both build kinds were checked, not one */
+}

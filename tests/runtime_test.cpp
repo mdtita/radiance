@@ -2031,6 +2031,70 @@ TEST(kv_pools_bind_each_layer_to_its_place_in_the_group) {
     CHECK_EQ(b[3].layer_slot[2], 0);
 }
 
+/* A looped adapter holds each looped layer T times: the engine brings up one paged cache per pass
+ * as a separate group, so one absolute layer appears in two groups' tables -- and at different
+ * depths, when a deeper pass's cache is carved smaller. A KV operand names a group and a layer, so
+ * the slot has to be the one that group's own table gives it. One index shared by both groups makes
+ * the second pass attend to the first pass's cache, which is the loop run twice over one history. */
+TEST(a_looped_core_holds_a_layer_in_two_caches_and_each_resolves_in_its_own) {
+    Fixture f;
+    f.kv.assign(3, rad::KVPoolBinding{});
+    rad::KVPoolBinding& first = f.kv[1];
+    first.base = g_kv_pool;
+    first.layer_stride = 4 * 2 * 16 * 8 * 2;              /* [4 blocks, 2 heads, 16, 2*4] bf16 */
+    first.bytes = 2 * first.layer_stride;
+    first.dtype = RAD_BF16;
+    first.layer_slot = { -1, -1, -1, 0, -1, -1, -1, 1 };  /* layers 3 then 7 */
+    first.rank = 4;
+    first.shape[0] = 4; first.shape[1] = 2; first.shape[2] = 16; first.shape[3] = 8;
+    rad::KVPoolBinding& second = f.kv[2];
+    second.base = (char*)g_kv_pool + first.bytes;
+    second.layer_stride = 8 * 2 * 16 * 8 * 2;             /* the same two layers, deeper, reversed */
+    second.bytes = 2 * second.layer_stride;
+    second.dtype = RAD_BF16;
+    second.layer_slot = { -1, -1, -1, 1, -1, -1, -1, 0 };
+    second.rank = 4;
+    second.shape[0] = 8; second.shape[1] = 2; second.shape[2] = 16; second.shape[3] = 8;
+    rad_op op = loose_op(f, "attn_paged");
+    CHECK_OK(f.start());
+    CHECK_OK(issue_once(f, 0, op, { RAD_KV(1, 7), RAD_KV(2, 7) }));
+    REQUIRE_EQ(g_rec.size(), (size_t)1);
+    const RadTensor& a = g_rec[0].t[0];
+    const RadTensor& b = g_rec[0].t[1];
+    CHECK(a.data == (char*)g_kv_pool + first.layer_stride);   /* group 1's slot for layer 7 */
+    CHECK(b.data == (char*)g_kv_pool + first.bytes);          /* group 2's slot 0, in its own pool */
+    CHECK(a.data != b.data);
+    CHECK_EQ((int)a.shape[0], 4);
+    CHECK_EQ((int)b.shape[0], 8);
+    /* A layer one cache holds and the other does not is refused for the one that lacks it, rather
+     * than answered from the other's table. */
+    refused(f, issue_once(f, 1, op, { RAD_KV(2, 11) }), RAD_E_INVAL, "asks KV group 2 for layer 11");
+    next_step_clean(f, 2, op, { RAD_KV(2, 3) });
+
+    /* And a per-pass state needs nothing here: the copies ride the state axis a recurrent kernel
+     * already indexes, so a group with three copies binds rank 4 with three times the states and
+     * no kernel has to know the loop exists. */
+    Program P;
+    P.kv_groups.resize(3);
+    rad::KVGroupInfo& lin = P.kv_groups[2];
+    lin.decl.kind = RAD_KV_LINEAR; lin.decl.dtype = RAD_F32;
+    lin.decl.n_head_kv = 4; lin.decl.state_dim[0] = 32; lin.decl.state_dim[1] = 16;
+    lin.layers = { 0, 1 };
+    std::vector<rad::KVGroupPlan> plans(3);
+    plans[2].kind = RAD_KV_LINEAR; plans[2].n_layers = 2; plans[2].n_states = 24;
+    plans[2].state_copies = 3; plans[2].state_passes = 3;
+    plans[2].bytes_per_state = 2 * 4 * 32 * 16 * 4;
+    std::vector<rad::KVPoolBinding> kb;
+    rad::bind_kv_pools(P, [&](int32_t g) -> const rad::KVGroupPlan* {
+        return g == 0 ? nullptr : &plans[(size_t)g];
+    }, &kb);
+    REQUIRE_EQ(kb.size(), (size_t)3);
+    CHECK_EQ((int)kb[2].rank, 4);
+    CHECK_EQ(kb[2].shape[0], (int64_t)24);
+    CHECK_EQ(kb[2].shape[1], (int64_t)4);
+    CHECK_EQ(kb[2].layer_slot[1], 1);
+}
+
 /* A staged pass copies the ranges its own tables occupy (kvstream/stage.h, "Volume"). Every id a
  * table names must lie in a range, or the attention reads another layer's bytes there; the ranges
  * are sorted, disjoint and at most kStageMaxRuns. Over random tables, a range never starts or ends

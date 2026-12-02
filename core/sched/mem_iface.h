@@ -498,7 +498,7 @@ struct KVBinding final : IKVManager {
  * the prefix cache also hashes each run's item content key (core/mm, over the processed patches)
  * and segment: the same picture at the same place hits, two pictures never alias. */
 inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
-                       uint64_t control_vector_salt = 0) {
+                       uint64_t control_vector_salt = 0, uint64_t loop_salt = 0) {
     out->clear();
     /* The runtime LoRA adapter is part of every block's key: KV written under an adapter is not
      * the base's. It enters the chain as one span over the whole sequence, keyed by the adapter's
@@ -526,6 +526,20 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
         k.hash = control_vector_salt ^ 0x43455643ull;   /* "CVEC" */
         out->push_back(k);
     }
+    /* The looped core's adapter is part of every block's key for the same reason a vector is: passes
+     * 1..T-1 write their own attention history, so the bytes behind a chain depend as much on how
+     * deep the loop ran as on the tokens, and a block computed by a run at one depth is wrong text
+     * for a run at another. The depth rides in with the adapter's digest rather than with the
+     * adapter's path, because two files with the same name are not the same weights: `loop_salt`
+     * comes from the two together (Engine::loop_salt_), so changing either moves the chain. A
+     * deployment with no adapter loaded passes 0, adds no span, and hashes exactly as it did. */
+    if (loop_salt != 0) {
+        MMContentKey k;
+        k.tok_begin = 0;
+        k.tok_end = INT32_MAX;
+        k.hash = loop_salt ^ 0x4c4f4f50ull;   /* "LOOP" */
+        out->push_back(k);
+    }
     if (!r.media) return;
     const mm::PromptMedia& pm = *r.media;
     for (const mm::RopeLayout::Run& run : pm.rope.runs) {
@@ -548,13 +562,20 @@ struct PCBinding final : IPrefixCache {
      * the cache stores hidden states' consequences. Per request, not per cache: two sequences of one
      * step may differ. */
     uint64_t salt_id = 0;
+    /* The looped core's identity (Engine::loop_salt_), or 0 with no --loop-adapter loaded. The
+     * control vector above changes what a step computes from the same tokens; this changes how many
+     * times the looped core runs over them. Same partition, different reason, so it rides in as a
+     * span of its own rather than folded into the vector's. Per engine rather than per request: every
+     * sequence of a step runs the same number of passes, so nothing here can differ between two
+     * requests the way the vector's salt can. */
+    uint64_t loop_salt = 0;
     /* Scratch for a request's media keys, reused so a text request's lookup allocates nothing. */
     mutable std::vector<MMContentKey> mm_;
     explicit PCBinding(PC* p) : m(p) {}
 
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, loop_salt);
         /* r.id: the admission takes its conversation's snapshots over. */
         return m->lookup(r.prompt, mm_, out, cap, r.id);
     }
@@ -574,7 +595,7 @@ struct PCBinding final : IPrefixCache {
     std::vector<BlockHash> restore_plan(const Request& r, uint64_t salt, bool whole_only = false,
                                         RestoreResult* res = nullptr) {
         if (res) *res = RestoreResult::Whole;
-        media_keys(r, &mm_, salt);
+        media_keys(r, &mm_, salt, loop_salt);
         std::vector<BlockHash> want = m->restorable_from(r.prompt, mm_);
         const int64_t need = (int64_t)want.size() - m->restore_room();
         if (need <= 0) return want;
@@ -594,7 +615,7 @@ struct PCBinding final : IPrefixCache {
     }
     void begin_step() override { m->begin_step(); }
     void hold(const Request& r) override {
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, loop_salt);
         m->hold(r.id, r.prompt, mm_);
     }
     void release(const Request& r) override { m->release(r.id); }
@@ -612,7 +633,7 @@ struct PCBinding final : IPrefixCache {
         if (n_tokens > (int64_t)toks.size()) n_tokens = (int64_t)toks.size();
         /* r.id is the session, the same id reserve_checkpoint keys its snapshots by.
          * The slot rides along so the session row knows which adapter answered last. */
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, loop_salt);
         return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label, r.lora_slot);
     }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
@@ -682,7 +703,7 @@ private:
     /* The chain reserve_checkpoint and commit_checkpoint both key on; shared so they cannot
      * drift apart. */
     BlockHash prefix_hash(const Request& r, int64_t pos) const {
-        media_keys(r, &mm_, salt_id);
+        media_keys(r, &mm_, salt_id, loop_salt);
         const int64_t bs = m->block_size();
         BlockHash h{};
         if (bs <= 0) return h;

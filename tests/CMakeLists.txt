@@ -180,7 +180,7 @@ set(RAD_TEST_CPU_BUDGET_museglimmer_test 10)  # Muse Glimmer's trunk and tower g
 # the published checkpoint itself when $RAD_LOOP_ADAPTER_REF or /tmp/looped-adapter-ref holds it.
 # Not yet measured: core/loop/loop_adapter.cpp was still landing as this was written, so tighten it
 # to the first real run's figure.
-set(RAD_TEST_CPU_BUDGET_loop_adapter_test 30)
+set(RAD_TEST_CPU_BUDGET_loop_adapter_test 8)  # 2.1 s CPU with the published checkpoint present (RAD_LOOP_ADAPTER_REF); 0.2 s when that case skips, which is every machine without the file
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.

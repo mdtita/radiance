@@ -9235,3 +9235,511 @@ TEST(prefix_cache_clear_retires_unpinned_checkpoints_and_keeps_pinned_ones) {
     f.pc.clear();
     CHECK_EQ(f.ck.used_slots(), 0);
 }
+
+/* ------------------------------------------------------------------ a looped core (--loop-adapter)
+ *
+ * --loop-adapter with --loop-passes T runs the looped layers T times inside one step, and every
+ * pass keeps its own recurrent stream, its own conv window and its own attention cache. Nothing
+ * here runs the loop: a CPU build has no looped kernel, so every case reaches the feature through
+ * the plan, the pools, the state row, the clearing list, the checkpoint copy and the cache's key.
+ * Sized from the plan rather than the flag, because the wrong copy count is not a crash -- pass 2
+ * reading pass 1's state is fluent text built on the wrong stream, and no read of the response
+ * says so.
+ */
+
+TEST(a_looped_core_plans_one_whole_state_per_pass_for_both_state_kinds) {
+    /* Each pass has its own stream, so a sequence owns T states rather than one state T times as
+     * wide, in the conv group exactly as in the linear one. A plan that widened the conv window
+     * instead of copying it reads to libhalo as a deeper draft of one step, and pass 1 then finds
+     * pass 0's history one entry to the right of where it looks. */
+    for (int32_t passes : { 1, 2, 3 }) {
+        Fixture f;
+        f.cfg.loop_passes = passes;
+        REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);   /* allocated vs kernel-indexed */
+        const int64_t want = passes > 1 ? (int64_t)passes : 1;
+        for (int32_t g : { (int32_t)G_GDN, (int32_t)G_CV }) {
+            const KVGroupPlan* p = f.kv.plan(g);
+            REQUIRE(p != nullptr);
+            CHECK_EQ(p->state_copies, want);
+            CHECK_EQ(p->state_passes, passes > 1 ? (int64_t)passes : 0ll);
+            CHECK_EQ(p->n_states, (int64_t)f.cfg.max_seqs * want);
+            CHECK_EQ(p->n_seq_states(), (int64_t)f.cfg.max_seqs);
+        }
+        /* What does not grow with the pass count is what one pass reads: a state's own bytes, and
+         * a conv window's entries. */
+        CHECK_EQ(f.kv.plan(G_GDN)->bytes_per_state, 4LL * 16 * 16 * 4 * 4);
+        CHECK_EQ(f.kv.plan(G_CV)->conv_slots, 3ll);                 /* conv_width 4 - 1 + n_spec 0 */
+        CHECK_EQ(f.kv.plan(G_CV)->bytes_per_state, 3LL * 2 * 8 * 2);
+        CHECK_EQ(f.kv.plan(G_FULL)->state_copies, 1ll);             /* a paged group holds no state */
+        CHECK_EQ(f.kv.plan(G_FULL)->state_passes, 0ll);
+    }
+    /* The cross-check between the bytes a group allocates and the bytes its kernels index runs
+     * after the copies are taken, so the shape a widened slot would produce is refused there
+     * rather than silently planned: sizing one linear state as if three passes made it three times
+     * as wide is not what a recurrent kernel walks. */
+    auto shape_of = [](int64_t declared, int32_t passes, int kind) {
+        std::vector<KVGroupInfo> g;
+        g.push_back(null_group());
+        KVGroupInfo k;
+        k.name = "state";
+        k.decl.kind = kind;
+        k.decl.dtype = RAD_F32;
+        k.decl.n_head_kv = 4;
+        k.decl.head_dim = 8;
+        k.decl.state_dim[0] = 16;
+        k.decl.state_dim[1] = 16;
+        k.layers = { 0, 1, 2, 3 };
+        k.bytes_per_state = declared;
+        g.push_back(k);
+        Config cfg = small_config();
+        cfg.loop_passes = passes;
+        cfg.checkpoint_slots = 0;
+        Pools p;
+        CHECK_OK(configure_pools(p, cfg));
+        KVManager kv;
+        int rc = RAD_OK;
+        stderr_of([&] { rc = kv.configure(g, cfg, p.kv()); });
+        return rc;
+    };
+    CHECK_OK(shape_of(4LL * 16 * 16 * 4 * 4, 3, RAD_KV_LINEAR));
+    CHECK_EQ(shape_of(3 * 4LL * 16 * 16 * 4 * 4, 3, RAD_KV_LINEAR), RAD_E_SHAPE);
+}
+
+TEST(the_paged_cache_gives_up_the_blocks_the_loops_extra_states_need) {
+    /* The extra states are fixed cost, paid out of the same pool before the first token, so the
+     * attention cache is what shrinks. Read the copies as free, or as coming out of a budget of
+     * their own, and the paged group is carved to a size the states do not leave room for: the
+     * first long prompt then finds no blocks in a model that advertised a full cache. */
+    Fixture one;
+    one.cfg.checkpoint_slots = 4;
+    REQUIRE_EQ(one.build_groups(hybrid_conv_groups()), RAD_OK);
+    Fixture three;
+    three.cfg.loop_passes = 3;
+    three.cfg.checkpoint_slots = 4;
+    REQUIRE_EQ(three.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK_EQ(three.kv.pool_bytes(G_GDN), 3 * one.kv.pool_bytes(G_GDN));
+    CHECK_EQ(three.kv.pool_bytes(G_CV), 3 * one.kv.pool_bytes(G_CV));
+    /* The linear state grows by two whole pools; the conv group's extra copies fit inside the
+     * padding its reservation already carried, so the fixed cost moves by the linear part alone. */
+    CHECK_EQ(three.kv.fixed_bytes(), one.kv.fixed_bytes() + 2 * one.kv.pool_bytes(G_GDN));
+    CHECK(three.kv.plan(G_FULL)->n_blocks < one.kv.plan(G_FULL)->n_blocks);
+    CHECK(three.kv.plan(G_FULL)->n_blocks > 0);
+}
+
+TEST(a_looped_core_and_speculative_tokens_are_refused_in_the_same_plan) {
+    /* Two reasons for more than one copy of a state, laid out differently: speculation's replay
+     * factors beside one committed state, and one whole state per pass. A plan carrying both would
+     * read a pass's committed state as a factor block, so the pair is refused by name. The flag
+     * parser refuses it too, but plan_groups runs on a raw config from a probe and must refuse it
+     * for either state kind -- a model whose only stateful group is a conv window is a model. */
+    auto plan = [](int kind, int32_t passes, int n_spec) {
+        std::vector<KVGroupInfo> g, all = hybrid_conv_groups();
+        g.push_back(all[0]);                       /* the null group, as every plan starts with it */
+        g.push_back(kind == RAD_KV_CONV ? all[3] : all[2]);
+        Config cfg = small_config();
+        cfg.n_spec = n_spec;
+        cfg.loop_passes = passes;
+        cfg.checkpoint_slots = 0;
+        Pools p;
+        CHECK_OK(configure_pools(p, cfg));
+        KVManager kv;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = kv.configure(g, cfg, p.kv()); });
+        return std::make_pair(rc, err);
+    };
+    const char* why = "cannot carry the replay-factor block and one state per pass in the same slots";
+    const std::pair<int, std::string> lin = plan(RAD_KV_LINEAR, 2, 1);
+    const std::pair<int, std::string> cv = plan(RAD_KV_CONV, 3, 2);
+    CHECK_EQ(lin.first, RAD_E_INVAL);
+    CHECK(lin.second.find(why) != std::string::npos);
+    CHECK_EQ(cv.first, RAD_E_INVAL);
+    CHECK(cv.second.find(why) != std::string::npos);
+    /* Either reason alone plans, and keeps its own row layout: one pass with speculation holds two
+     * copies named as triples, which is the row the state-index cases pin. */
+    Fixture spec;
+    spec.cfg.n_spec = 2;
+    spec.cfg.checkpoint_slots = 0;
+    REQUIRE_EQ(spec.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK_EQ(spec.kv.plan(G_GDN)->state_copies, 2ll);
+    CHECK_EQ(spec.kv.plan(G_GDN)->state_passes, 0ll);
+    CHECK_EQ(spec.kv.plan(G_CV)->state_copies, 1ll);
+    CHECK_EQ(spec.kv.state_index_width(G_GDN), 6ll);
+    CHECK_EQ(spec.kv.state_index_width(G_CV), 1ll);
+}
+
+TEST(one_looped_sequence_holds_one_logical_state_slot_and_pays_for_every_copy) {
+    /* A loop's extra streams belong to one sequence, so the free list hands out one logical slot
+     * and the pool charges every copy. A free list that counted physical slots admits max_seqs/T
+     * sequences to a pool sized for max_seqs and two sequences share pass 1's state; a used-bytes
+     * count that forgot the copies hides a third of the pool from every accounting that keeps a
+     * long prompt out of an eviction. */
+    Fixture f;
+    f.cfg.loop_passes = 3;
+    REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+    const KVGroupPlan* lin = f.kv.plan(G_GDN);
+    const KVGroupPlan* cv = f.kv.plan(G_CV);
+    REQUIRE(lin && cv);
+    REQUIRE_EQ(lin->state_copies, 3ll);
+    const int64_t span = lin->n_seq_states();
+    CHECK_EQ(f.kv.free_states(G_GDN), span);
+    std::vector<int32_t> given;
+    for (uint64_t id = 1; id <= (uint64_t)span; ++id) {
+        CHECK_OK(f.kv.add_sequence(id));
+        CHECK_OK(f.kv.ensure(id, 16));
+        const int32_t s = f.kv.state_slot(id, G_GDN);
+        REQUIRE(s >= 0);
+        CHECK((int64_t)s < span);                  /* a logical slot, never one of its three copies */
+        given.push_back(s);
+        CHECK_EQ(f.kv.pool_bytes_used(G_GDN),
+                 (int64_t)id * 3 * lin->bytes_per_state);
+    }
+    std::sort(given.begin(), given.end());
+    CHECK(std::adjacent_find(given.begin(), given.end()) == given.end());   /* all distinct */
+    CHECK_EQ(f.kv.free_states(G_GDN), 0ll);
+    CHECK_EQ(f.kv.pool_bytes_used(G_CV), span * 3 * cv->bytes_per_state);
+    f.kv.free_sequence(1);
+    CHECK_EQ(f.kv.free_states(G_GDN), 1ll);
+    CHECK_EQ(f.kv.pool_bytes_used(G_GDN), (span - 1) * 3 * lin->bytes_per_state);
+}
+
+TEST(a_looped_state_pool_that_does_not_fit_says_which_knob_to_turn) {
+    /* Three passes are three states a sequence, charged before the first token, so a configuration
+     * the pool absorbed at one pass can fail to fit at three -- and the refusal has to name the
+     * knob. A stateful group's growth is a fixed cost, so this is the fixed-costs refusal and not
+     * the one about a group's own reserve: the attention cache is not oversubscribed, it simply has
+     * nothing left to give, and telling the operator to shrink the cache would not help. */
+    Fixture deep;
+    deep.cfg.max_seqs = 22;
+    deep.cfg.loop_passes = 3;
+    deep.cfg.checkpoint_slots = 0;
+    CHECK_OK(configure_pools(deep.pools, deep.cfg));
+    int rc = RAD_OK;
+    const std::string err = stderr_of(
+        [&] { rc = deep.kv.configure(hybrid_conv_groups(), deep.cfg, deep.pools.kv()); });
+    CHECK_EQ(rc, RAD_E_NOMEM);
+    CHECK(err.find("does not fit its fixed costs") != std::string::npos);
+    CHECK(err.find("--max-num-seqs") != std::string::npos);
+    CHECK(err.find("did not fit the KV pool") == std::string::npos);
+    /* The loop is priced, not forbidden: two passes at 22 sequences fit, and three passes at the
+     * sequence count the arithmetic allows plan again. */
+    Fixture two;
+    two.cfg.max_seqs = 22;
+    two.cfg.loop_passes = 2;
+    two.cfg.checkpoint_slots = 0;
+    CHECK_OK(configure_pools(two.pools, two.cfg));
+    CHECK_OK(two.kv.configure(hybrid_conv_groups(), two.cfg, two.pools.kv()));
+    Fixture eight;
+    eight.cfg.loop_passes = 3;
+    eight.cfg.checkpoint_slots = 0;
+    CHECK_OK(configure_pools(eight.pools, eight.cfg));
+    CHECK_OK(eight.kv.configure(hybrid_conv_groups(), eight.cfg, eight.pools.kv()));
+    CHECK(eight.kv.plan(G_FULL)->n_blocks > 0);
+}
+
+TEST(each_pass_of_a_looped_core_reads_its_own_column_of_the_state_row) {
+    /* The kernels take one row per sequence and pick the column of the pass they are running. A
+     * row that repeats the speculation triple, or that names one slot for every pass, has every
+     * pass after the first reading and writing pass 0's stream: the step runs the loop T times over
+     * one state, which costs the time and buys nothing. */
+    for (int32_t passes : { 2, 3 }) {
+        Fixture f;
+        f.cfg.loop_passes = passes;
+        REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+        const int32_t span = (int32_t)f.kv.plan(G_GDN)->n_seq_states();
+        const int32_t cspan = (int32_t)f.kv.plan(G_CV)->n_seq_states();
+        CHECK_EQ(f.kv.state_index_width(G_GDN), (int64_t)passes);
+        CHECK_EQ(f.kv.state_index_width(G_CV), (int64_t)passes);
+        CHECK_EQ(f.kv.state_index_width(G_FULL), 0ll);
+        CHECK_OK(f.kv.add_sequence(1));
+        CHECK_OK(f.kv.ensure(1, 16));
+        const int32_t s = f.kv.state_slot(1, G_GDN), c = f.kv.state_slot(1, G_CV);
+        REQUIRE(s >= 0 && c >= 0);
+        int32_t row[8];
+        std::fill(row, row + 8, -9);
+        CHECK_EQ(f.kv.state_index_row(1, G_GDN, row, 8), passes);
+        for (int32_t j = 0; j < passes; ++j) CHECK_EQ(row[j], s + j * span);
+        CHECK_EQ(row[passes], -9);                       /* nothing written past the row's width */
+        CHECK_EQ(f.kv.state_index_row(1, G_CV, row, 8), passes);
+        for (int32_t j = 0; j < passes; ++j) CHECK_EQ(row[j], c + j * cspan);
+        CHECK_EQ(f.kv.state_index_row(1, G_GDN, row, 2), 2);        /* never past `max` */
+        CHECK_EQ(row[0], s);
+        CHECK_EQ(row[1], s + span);
+        CHECK_EQ(f.kv.state_index_row(1, G_FULL, row, 8), 0);
+        CHECK_EQ(f.kv.state_index_row(99, G_GDN, row, 8), passes);  /* no slot: -1 across */
+        for (int32_t j = 0; j < passes; ++j) CHECK_EQ(row[j], -1);
+    }
+    /* One pass and no speculation is still the one column every driver already reads. */
+    Fixture one;
+    REQUIRE_EQ(one.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK_EQ(one.kv.state_index_width(G_GDN), 1ll);
+    CHECK_EQ(one.kv.state_index_width(G_CV), 1ll);
+}
+
+TEST(a_looped_state_slot_is_cleared_in_every_pass_when_it_is_handed_out) {
+    /* A state handed to a new sequence must start empty, and under a loop that is T states: a clear
+     * list that stops at copy 0 leaves passes 1 and 2 holding the previous holder's stream, which
+     * is a conversation resumed as itself with someone else's history behind it. The list is also
+     * what the engine memsets, so a build with one pass must still name one slot a group. */
+    Fixture f;
+    f.cfg.loop_passes = 3;
+    REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+    const int32_t span = (int32_t)f.kv.plan(G_GDN)->n_seq_states();
+    const int32_t cspan = (int32_t)f.kv.plan(G_CV)->n_seq_states();
+    using Clears = std::vector<std::pair<int32_t, int32_t>>;
+    auto clears = [&]() {
+        Clears v;
+        for (const StateClear& c : f.kv.state_clears()) v.push_back({ c.group, c.slot });
+        return v;
+    };
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK(f.kv.state_clears().empty());
+    CHECK_OK(f.kv.ensure(1, 16));
+    const int32_t s1 = f.kv.state_slot(1, G_GDN), c1 = f.kv.state_slot(1, G_CV);
+    REQUIRE(s1 >= 0 && c1 >= 0);
+    CHECK(clears() == (Clears{ { G_GDN, s1 }, { G_GDN, s1 + span }, { G_GDN, s1 + 2 * span },
+                               { G_CV, c1 }, { G_CV, c1 + cspan }, { G_CV, c1 + 2 * cspan } }));
+    CHECK_OK(f.kv.ensure(1, 40));                        /* a held slot is not named again */
+    CHECK_EQ(f.kv.state_clears().size(), 6u);
+    f.kv.clear_state_clears();
+    CHECK(f.kv.state_clears().empty());
+
+    /* One pass names one slot a group: the loop adds columns, it does not add them to a build that
+     * has no loop. */
+    Fixture one;
+    REQUIRE_EQ(one.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK_OK(one.kv.add_sequence(1));
+    CHECK_OK(one.kv.ensure(1, 16));
+    const int32_t o = one.kv.state_slot(1, G_GDN), oc = one.kv.state_slot(1, G_CV);
+    Clears got;
+    for (const StateClear& c : one.kv.state_clears()) got.push_back({ c.group, c.slot });
+    CHECK(got == (Clears{ { G_GDN, o }, { G_CV, oc } }));
+
+    /* The bytes, at the addresses the named slots name: zeroing them zeroes all three copies of
+     * the sequence just handed a slot and leaves every other slot of both pools alone. */
+    if (!device_is_host()) {
+        SKIP("the looped state bytes are read on the host backend only (%s here)",
+             device_backend_name());
+    }
+    f.kv.clear_state_clears();
+    CHECK_OK(f.kv.preempt(1));
+    CHECK_OK(f.kv.ensure(1, 16));
+    for (const KVGroupPlan& p : f.kv.plans()) {
+        if (!p.stateful()) continue;
+        for (int64_t l = 0; l < p.n_layers; ++l)
+            for (int64_t s = 0; s < p.n_states; ++s)
+                std::memset(f.kv.state_ptr(p.index, (int32_t)l, (int32_t)s), (int)(0x40 + s),
+                            (size_t)p.layer_bytes_per_state());
+    }
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    std::set<std::pair<int32_t, int64_t>> zeroed;
+    for (const StateClear& c : f.kv.state_clears()) {
+        const KVGroupPlan* p = f.kv.plan(c.group);
+        for (int64_t l = 0; l < p->n_layers; ++l)
+            CHECK_OK(rad_memset_async(f.kv.state_ptr(c.group, (int32_t)l, c.slot), 0,
+                                      p->layer_bytes_per_state(), st));
+        zeroed.insert({ c.group, c.slot });
+    }
+    CHECK_OK(rad_stream_sync(st));
+    rad_stream_destroy(st);
+    CHECK_EQ(zeroed.size(), 6u);
+    int64_t wrong = 0;
+    for (const KVGroupPlan& p : f.kv.plans()) {
+        if (!p.stateful()) continue;
+        for (int64_t l = 0; l < p.n_layers; ++l)
+            for (int64_t s = 0; s < p.n_states; ++s) {
+                const unsigned char want = zeroed.count({ p.index, s }) ? 0 : (unsigned char)(0x40 + s);
+                const unsigned char* b = (unsigned char*)f.kv.state_ptr(p.index, (int32_t)l, (int32_t)s);
+                for (int64_t i = 0; i < p.layer_bytes_per_state(); ++i) wrong += b[i] != want;
+            }
+    }
+    CHECK_EQ(wrong, 0ll);
+}
+
+/* As states_wrong, for a build whose copies are per-pass streams: copy k of every group's `dst`
+ * slot has to hold copy k of `src`, and every other physical slot has to hold what it was filled
+ * with. Comparing copy 0 alone is what a one-copy build can afford; here it would pass with passes
+ * 1 and 2 of the restored sequence still holding its own previous state. */
+static int64_t loop_states_wrong(const KVManager& kv, int rank, const std::vector<int32_t>& dst,
+                                 const std::vector<int32_t>& src) {
+    int64_t wrong = 0;
+    for (const KVGroupPlan& p : kv.plans()) {
+        if (!p.stateful()) continue;
+        const int64_t lb = p.layer_bytes_per_state(), span = p.n_seq_states();
+        const int64_t d = dst[(size_t)p.index];
+        for (int64_t l = 0; l < p.n_layers; ++l)
+            for (int64_t s = 0; s < p.n_states; ++s) {
+                const int64_t k = s - d;
+                const int32_t from = (k >= 0 && k % span == 0 && k / span < p.ckpt_copies())
+                                         ? (int32_t)(src[(size_t)p.index] + (k / span) * span)
+                                         : (int32_t)s;
+                const unsigned char* b = (unsigned char*)kv.state_ptr(p.index, (int32_t)l, (int32_t)s);
+                for (int64_t i = 0; i < lb; ++i)
+                    wrong += b[i] != pat(rank, p.index * 16 + l, from, i);
+            }
+    }
+    return wrong;
+}
+
+TEST(a_checkpoint_carries_every_pass_of_a_looped_core) {
+    if (!host_backend_or_skip("the looped checkpoint round trip")) return;
+    /* A resumed sequence has to start every pass on its own state: a blob carrying copy 0 alone
+     * restarts pass 0 and starts the rest from zero, which reads as a model that stopped looping
+     * partway through a conversation, and a blob that walked copies inside a layer instead of
+     * layers inside a copy cannot be read back by the same order. The one-pass blob is the same
+     * bytes in the same order, because copy 0 comes first. */
+    Fixture f;
+    f.cfg.loop_passes = 3;
+    f.cfg.checkpoint_slots = 4;
+    REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+    const KVGroupPlan* lin = f.kv.plan(G_GDN);
+    const KVGroupPlan* cv = f.kv.plan(G_CV);
+    REQUIRE(lin && cv);
+    REQUIRE_EQ(lin->ckpt_copies(), 3ll);
+    REQUIRE_EQ(cv->ckpt_copies(), 3ll);
+    REQUIRE_EQ(f.kv.checkpoint_bytes(), 3 * (lin->bytes_per_state + cv->bytes_per_state));
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.add_sequence(2));
+    CHECK_OK(f.kv.ensure(1, 16));
+    CHECK_OK(f.kv.ensure(2, 16));
+    const std::vector<int32_t> a = slots_of(f.kv, 1), b = slots_of(f.kv, 2);
+    fill_states(f.kv, 0);
+    int32_t ck = -1;
+    REQUIRE_EQ(f.kv.alloc_checkpoint(&ck), RAD_OK);
+    unsigned char* blob = (unsigned char*)f.kv.checkpoint_ptr(ck);
+    std::memset(blob, 0xA5, (size_t)f.kv.checkpoint_bytes());
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), ck, st));
+    CHECK_OK(rad_stream_sync(st));
+
+    /* The blob, walked here: each group's copies in order, and inside each copy one layer after
+     * another -- the order a restore has to repeat. */
+    int64_t off = 0, wrong = 0;
+    for (int32_t g : { (int32_t)G_GDN, (int32_t)G_CV }) {
+        const KVGroupPlan* p = f.kv.plan(g);
+        const int64_t lb = p->layer_bytes_per_state(), span = p->n_seq_states();
+        for (int64_t k = 0; k < p->ckpt_copies(); ++k)
+            for (int64_t l = 0; l < p->n_layers; ++l, off += lb)
+                for (int64_t i = 0; i < lb; ++i)
+                    wrong += blob[off + i] !=
+                             pat(0, g * 16 + l, (int32_t)(a[(size_t)g] + k * span), i);
+    }
+    CHECK_EQ(off, f.kv.checkpoint_bytes());
+    CHECK_EQ(wrong, 0ll);
+    CHECK_EQ(loop_states_wrong(f.kv, 0, b, b), 0ll);        /* a save writes no slot */
+
+    CHECK_OK(f.kv.checkpoint_restore(b.data(), (int)b.size(), ck, st));
+    CHECK_OK(rad_stream_sync(st));
+    CHECK_EQ(loop_states_wrong(f.kv, 0, b, a), 0ll);        /* every column came back */
+
+    /* One pass carries one state a group, the size and order such a build has always had. */
+    Fixture one;
+    one.cfg.checkpoint_slots = 4;
+    REQUIRE_EQ(one.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK_EQ(one.kv.checkpoint_bytes(),
+             one.kv.plan(G_GDN)->bytes_per_state + one.kv.plan(G_CV)->bytes_per_state);
+    CHECK_EQ(f.kv.checkpoint_bytes(), 3 * one.kv.checkpoint_bytes());
+    rad_stream_destroy(st);
+}
+
+TEST(a_looped_core_leaves_the_on_card_checkpoint_stage_unplanned) {
+    /* The stage lets a spanned prefill take its tail snapshot inside the step's last chunk, and
+     * rad_ckpt_snap names a group and a layer, never a pass: with one whole state per pass it could
+     * fill pass 0 and nothing else, so the snapshot would be half live and half a step behind. Such
+     * a build snapshots at the chunk's end, where the copy walks every pass, so the stage stays
+     * unplanned and the pool is not carved for it -- and the build says so instead of losing a
+     * documented behaviour in silence. */
+    /* One pass plans the stage every spanned prefill has always planned. */
+    Fixture a;
+    a.cfg.ckpt_stage = true;
+    a.cfg.prefill_span = 2;
+    a.cfg.prefill_tail_snapshot = true;
+    a.cfg.prefix_cache = true;
+    int rc = RAD_OK;
+    const std::string e1 = stderr_of([&] { rc = a.build(true, 4); });
+    CHECK_EQ(rc, RAD_OK);
+    CHECK_EQ(a.kv.ckpt_stage_bytes(), a.kv.checkpoint_bytes());
+    CHECK(a.kv.ckpt_stage() != nullptr);
+    Fixture b;
+    b.cfg.loop_passes = 3;
+    b.cfg.ckpt_stage = true;
+    b.cfg.prefill_span = 2;
+    b.cfg.prefill_tail_snapshot = true;
+    b.cfg.prefix_cache = true;
+    const std::string e3 = stderr_of([&] { CHECK_OK(b.build(true, 4)); });
+    CHECK(b.kv.checkpoint_bytes() > 0);
+    CHECK_EQ(b.kv.ckpt_stage_bytes(), 0ll);
+    CHECK(b.kv.ckpt_stage() == nullptr);
+    CHECK(e3.find("no checkpoint stage") != std::string::npos);
+    CHECK(e1.find("no checkpoint stage") == std::string::npos);
+}
+
+TEST(a_loop_salt_adds_one_span_over_the_whole_sequence_and_zero_adds_none) {
+    /* Every block of a chain has to overlap the loop's identity, or the blocks before the last are
+     * shared between pass counts and a deeper run reads attention rows the shallower one never
+     * computed. Zero adds no span, which is what an engine without --loop-adapter passes, so its
+     * keys stay the keys they have always been. */
+    std::vector<MMContentKey> none, first, other;
+    const Request r = turn(1, tok_run(1, 32), {});
+    media_keys(r, &none, 0, 0);
+    media_keys(r, &first, 0, 0x1111);
+    media_keys(r, &other, 0, 0x2222);
+    CHECK(none.empty());
+    REQUIRE_EQ(first.size(), 1u);
+    CHECK_EQ(other.size(), 1u);
+    CHECK_EQ((int)first[0].tok_begin, 0);
+    CHECK_EQ((int)first[0].tok_end, (int)INT32_MAX);
+    CHECK(first[0].hash != other[0].hash);
+    /* Independent of an adapter's and a control vector's spans, and the three compose: the loop's
+     * span is the same span whichever of the others are present. */
+    Request v = r;
+    v.lora_uid = 5;
+    v.sp.use_control_vector = true;
+    v.cvec_salt = 0x77;
+    std::vector<MMContentKey> all, without;
+    media_keys(v, &all, 0x77, 0x1111);
+    media_keys(v, &without, 0x77, 0);
+    REQUIRE_EQ(all.size(), 3u);
+    REQUIRE_EQ(without.size(), 2u);
+    CHECK_EQ(all[2].hash, first[0].hash);
+    CHECK(all[2].hash != all[1].hash);
+    CHECK(all[1].hash != all[0].hash);
+}
+
+TEST(a_looped_run_shares_no_block_or_snapshot_with_the_same_core_run_once) {
+    /* Passes past the first append attention rows and recurrent state the shallower run never
+     * wrote, so a chain published at one depth is wrong KV at another: the hit reuses the
+     * consequences of hidden states that were never computed, which is fluent text with the wrong
+     * depth of memory behind it. */
+    Fixture f;
+    REQUIRE_EQ(f.build(/*with_linear=*/true, /*ckpt_slots=*/4), RAD_OK);
+    PCBinding<PrefixCache> deep(&f.pc);
+    deep.loop_salt = 0x1111;
+    const Request r = turn(7, tok_run(100, 300), tok_run(9000, 40));
+    const int32_t slot = serve_turn(f, deep, r, 320);
+    REQUIRE(slot >= 0);
+    const auto again = cat(cat(r.prompt, r.output), tok_run(20000, 50));
+    const CacheHit same = deep.lookup(turn(8, again, {}), nullptr, nullptr);
+    CHECK_EQ(same.n_attn_tokens, 336);
+    CHECK_EQ(same.checkpoint_slot, slot);
+    auto miss_at = [&](IPrefixCache& b, uint64_t id) {
+        const CacheHit h = b.lookup(turn(id, again, {}), nullptr, nullptr);
+        CHECK_EQ(h.n_attn_tokens, 0);
+        CHECK_EQ(h.checkpoint_slot, -1);
+    };
+    PCBinding<PrefixCache> deeper(&f.pc);
+    deeper.loop_salt = 0x2222;
+    PCBinding<PrefixCache> stock(&f.pc);
+    miss_at(deeper, 9);
+    miss_at(stock, 9);
+    /* The other way round: a chain published by an engine with no adapter is keys a plain lookup
+     * still finds, and a looped one cannot read. */
+    const Request base = turn(10, tok_run(40000, 300), tok_run(41000, 40));
+    const int32_t plain_slot = serve_turn(f, stock, base, 320);
+    REQUIRE(plain_slot >= 0);
+    const auto next = cat(cat(base.prompt, base.output), tok_run(42000, 50));
+    CHECK_EQ(f.pc.lookup(next, {}).n_attn_tokens, 336);
+    CHECK_EQ(f.pc.lookup(next, {}).checkpoint_slot, plain_slot);
+    CHECK_EQ(deep.lookup(turn(11, next, {}), nullptr, nullptr).n_attn_tokens, 0);
+}

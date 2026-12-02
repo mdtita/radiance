@@ -12955,6 +12955,94 @@ TEST(flashnext_qsa_tail_is_per_layer_state) {
     CHECK(layers == (std::set<int64_t>{ 3, 7 }));
 }
 
+/* An adapter running T passes through a looped core gives each pass after the first its own full
+ * attention cache, since a pass reads the history the pass before it wrote. The extra groups are
+ * the last handles, in pass order, declared as `kv_attn` is and bound to exactly the attention
+ * layers inside [core_start, core_end). A null `loop_adapter` is the served deployment, and the
+ * pinned graph and steps hashes at the end of this file already hold it unchanged, so only the
+ * adapter-carrying cases are checked here. */
+TEST(flashnext_a_looped_core_declares_one_attention_cache_per_pass_after_the_first) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    size_t base = 0;
+    std::vector<std::string> base_names;
+    uint64_t h[4] = {};
+    /* The eight-layer fixture keeps full attention at 3 and 7 (`full_attention_interval` 4), so the
+     * whole model is a legal looped window and both attention layers sit inside it. */
+    for (const int t : { 0, 1, 2, 3 }) {
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        RadLoopAdapter la{};
+        la.core_start = 0; la.core_end = meta.n_layers; la.core_len = meta.n_layers;
+        la.max_passes = 8; la.num_passes = t > 0 ? t : 1;
+        if (t > 0) ctx.loop_adapter = &la;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+        h[t] = graph_hash(b);
+        if (t == 0) {
+            base = b.kv_groups.size();
+            for (const RecKV& k : b.kv_groups) base_names.push_back(k.name);
+            CHECK(base >= 3);
+            continue;
+        }
+        CHECK_EQ(b.kv_groups.size(), base + (size_t)(t - 1));   /* T = 1 adds no group */
+        for (size_t g = 0; g < base; ++g) CHECK_EQ(b.kv_groups[g].name, base_names[g]);
+        REQUIRE(base_names[0] == "kv_attn");
+        /* Which layers the loop runs is the arch's own decision: take it from the layers `kv_attn`
+         * is bound to inside the window, rather than restating its attention predicate. */
+        std::set<int64_t> want;
+        for (const auto& [l, g] : b.binds)
+            if (g == 1 && l >= la.core_start && l < la.core_end) want.insert(l);
+        CHECK_EQ(want.size(), (size_t)2);
+        for (int p = 1; p < t; ++p) {
+            const size_t gi = base + (size_t)(p - 1);
+            REQUIRE(gi < b.kv_groups.size());
+            const RecKV& k = b.kv_groups[gi];
+            CHECK_EQ(k.name, std::string("kv_attn_p") + std::to_string(p));
+            CHECK_EQ((int)k.d.kind, (int)RAD_KV_FULL);
+            /* What a token of this cache costs is kind, dtype, kv heads and head_dim over the bound
+             * layers, which is exactly what Builder::finish_kv_groups multiplies: equal here means
+             * equal bytes a token there. */
+            CHECK_EQ(k.d.dtype, b.kv_groups[0].d.dtype);
+            CHECK_EQ(k.d.n_head_kv, b.kv_groups[0].d.n_head_kv);
+            CHECK_EQ(k.d.head_dim, b.kv_groups[0].d.head_dim);
+            std::set<int64_t> got;
+            size_t bound = 0;
+            for (const auto& [l, g] : b.binds)
+                if (g == (rad_kvgroup)(gi + 1)) { got.insert(l); ++bound; }
+            CHECK(got == want);
+            CHECK_EQ(bound, want.size());
+        }
+        if (t == 3) {   /* the extra groups ride along a step that issues nothing to them yet */
+            const auto k = kit(b, { 1, 1 }, {});
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+            CHECK_PASSES(b, v);
+        }
+    }
+    CHECK_EQ(h[0], h[1]);
+    CHECK(h[1] != h[2]);
+    CHECK(h[2] != h[3]);
+    CHECK(h[1] != h[3]);
+}
+
+/* A looped window holding no attention layer has no history to divide between the passes, and an
+ * empty KV group is a division by zero in the block manager, so the arch refuses by name. */
+TEST(flashnext_a_looped_core_of_only_delta_net_layers_is_refused) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    RadBuilder b;
+    b.encs = { { "draft_head", u2_head() } };
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    RadLoopAdapter la{};
+    la.core_start = 0; la.core_end = 3; la.core_len = 3;   /* layers 0..2: no attention among them */
+    la.max_passes = 8; la.num_passes = 3;
+    ctx.loop_adapter = &la;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = qwen4exp_fp8::declare(&b, &meta, &ctx); });
+    CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+    CHECK(std::string::npos != err.find("every layer in it is a delta-net layer"));
+}
+
 /* The rope table has a row for every position a step can name: a verify and the draft rounds run
  * up to max_spec past max_ctx, so a table ending at max_ctx would rotate them by unwritten rows.
  * Every draft pass fills its own rows before anything reads them, since a round's positions are

@@ -3016,11 +3016,18 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     kv_iface_ = std::make_unique<KVBinding<KVManager>>(&ranks_[0]->kv);
     pc_iface_ = std::make_unique<PCBinding<PrefixCache>>(&ranks_[0]->prefix);
+    /* The looped core's identity partitions the block cache too (PCBinding::loop_salt): passes
+     * 1..T-1 write their own attention history, so the KV behind a chain says how deep the loop ran
+     * as surely as it says which tokens produced it. Derived at declare, beside the load, where the
+     * digest and the served depth are first both known; zero with no adapter loaded, which is every
+     * configuration that predates the flag, and then every chain hashes as it did. */
+    auto* pcb = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
+    pcb->loop_salt = loop_salt_;
     /* The control vector's identity partitions the block cache (PCBinding::salt_id): a request
      * that runs with the projection on never adopts a block or a linear-state snapshot produced
      * without it, or the other way round. Zero with no vector loaded, and then every chain hashes
      * exactly as it did before the feature existed. */
-    static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->salt_id = cvec_salt_;
+    pcb->salt_id = cvec_salt_;
     /* The restore path, installed only when the tiers are on. The scheduler calls it before the
      * admission lookup without knowing about tiers, so it is a callable rather than an include in
      * core/sched.

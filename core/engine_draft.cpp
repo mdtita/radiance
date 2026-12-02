@@ -379,10 +379,18 @@ int Engine::tree_compact(int rows) {
                 q.n_ent     = (int32_t)b->shape[2];
                 q.n_head    = (int32_t)((b->shape[1] + kAdvConvChunk - 1) / kAdvConvChunk);
             } else {
-                /* A recurrent state under the anchor form (two copies: the state and the replay
-                 * records, abi/rad_gdn_anchor.h). A group kept per candidate has no records. */
+                /* The recurrent state under the anchor form (two copies: the state and the replay
+                 * records, abi/rad_gdn_anchor.h). A group kept per candidate has no records.
+                 * What the walk needs is the anchor form itself, so it is tested for what it is:
+                 * a speculating build, whose second copy holds the records, at the slot
+                 * `copy_off` gives. A group's copies may be one recurrent state per pass of a
+                 * looped core instead, and those hold no records to compact -- a deployment
+                 * cannot reach that combination here, because a looped core's extra passes are
+                 * refused together with speculation, so naming the form rather than the number 2
+                 * only keeps this honest if that ever changes. */
                 const KVGroupPlan* pl = rk.kv.plan((int32_t)g);
-                if (!pl || pl->state_copies != 2) continue;
+                if (!pl || cfg_.n_spec <= 0 || pl->state_passes > 0 || pl->state_copies < 2)
+                    continue;
                 if (b->rank != 4 || (bits != 16 && bits != 32)) {
                     RAD_ERR("speculation: state group %zu (%s, rank %u) is not one a tree's "
                             "acceptance can move", g, rad_dtype_name(b->dtype), b->rank);

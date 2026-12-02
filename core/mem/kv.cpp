@@ -186,9 +186,33 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
                 p.window_blocks = ceil_div(g.decl.window, p.block_size) + 1;
             }
         } else if (p.kind == RAD_KV_LINEAR || p.kind == RAD_KV_CONV) {
+            /* A stateful group holds more than one copy per sequence for one of two reasons and
+             * never both at once: speculation's replay-factor block beside one committed state, or
+             * one whole state per pass of a looped core. The two differ in what the later copies are,
+             * and the state_index row that names them is laid out differently, so a plan carrying
+             * both would read pass 2's state as a factor block. The flag parser and the adapter load
+             * refuse the pair (core/config.cpp, core/engine_bringup.cpp); this is the plan refusing
+             * it too, because plan_groups also runs on a raw config from a test or a probe, and it
+             * covers a model whose only stateful group is a conv window. */
+            if (cfg.n_spec > 0 && cfg.loop_passes > 1) {
+                RAD_ERR("KV group '%s': %d speculative tokens with %d loop passes: a stateful group "
+                        "cannot carry the replay-factor block and one state per pass in the same "
+                        "slots; run one pass (--loop-passes 1) or no speculation "
+                        "(--num-speculative-tokens 0)",
+                        p.name.c_str(), cfg.n_spec, cfg.loop_passes);
+                return RAD_E_INVAL;
+            }
+            const int64_t passes = cfg.loop_passes > 1 ? (int64_t)cfg.loop_passes : 1;
             if (p.kind == RAD_KV_CONV) {
                 /* A rolling window of conv_width-1 + n_spec entries, so a speculative rejection is
-                 * a read-offset change rather than a recompute (spec §10). */
+                 * a read-offset change rather than a recompute (spec §10). Those entries are one
+                 * window over time rather than a set of windows: the kernel works out how many
+                 * query rows a step carries from the extent itself, state_len_max less
+                 * conv_width - 2 (libhalo/halo_gdn_conv_w4_h128_bf16.hip), so widening it past
+                 * conv_width - 1 + n_spec reads as a deeper draft, not as room for another
+                 * stream. Something wanting one window per pass takes a copy per sequence -- a
+                 * whole window a slot, named by a column of the state_index row, as a linear
+                 * group's passes are -- and leaves this number alone. */
                 p.conv_slots = conv_window_entries(g.decl, cfg.n_spec);
                 if (p.conv_slots <= 0) {
                     RAD_ERR("KV group '%s': conv_width %lld with n_spec %d gives 0 slots",
@@ -199,6 +223,9 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
                     ? g.bytes_per_state
                     : p.conv_slots * g.decl.n_head_kv * g.decl.head_dim * elt * p.n_layers;
             } else {
+                /* A linear group holds either speculation's replay factors beside one committed
+                 * state, or one whole committed state for each pass of a looped core -- the refusal
+                 * above keeps those apart. */
                 p.bytes_per_state = g.bytes_per_state > 0
                     ? g.bytes_per_state
                     : g.decl.n_head_kv * g.decl.state_dim[0] * g.decl.state_dim[1] * elt
@@ -210,9 +237,21 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
                  * (4*head_k + head_v + 8) floats a head against head_v * head_k for the state, so
                  * they fit in a second slot, and the next step replays the accepted prefix from
                  * them. The engine zeroes both slots when handed out (a zero factor replays as the
-                 * identity) and makes state_index wide enough to name them. */
-                p.state_copies = cfg.n_spec > 0 ? 2 : 1;
+                 * identity) and makes state_index wide enough to name them.
+                 *
+                 * A looped core is the other reason: pass p of the core keeps its own recurrent
+                 * stream across tokens, so it reads and writes a state of its own rather than
+                 * continuing pass p - 1's. That wants one whole state a pass, and the pass count
+                 * is already bounded at 8 by the flag, so the pool grows by that and no more.
+                 * Either way one copy per extra slot, taken below with the conv group's. */
             }
+            /* One copy per pass of a looped core, for either kind: pass p keeps its own recurrent
+             * stream and its own conv window, and names them as column p of the state_index row.
+             * Speculation's second copy belongs to the linear group alone -- a conv window already
+             * holds the rejected tokens as entries -- so the two reasons are taken as the larger. */
+            p.state_copies = std::max<int64_t>(cfg.n_spec > 0 && p.kind == RAD_KV_LINEAR ? 2 : 1,
+                                              passes);
+            p.state_passes = passes > 1 ? passes : 0;
             if (p.bytes_per_state <= 0) {
                 RAD_ERR("KV group '%s': per-sequence state computes to 0", p.name.c_str());
                 return RAD_E_INVAL;
@@ -276,7 +315,11 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
     /* ---- fixed costs first: they are not per-token ---- */
     checkpoint_bytes_ = 0;
     window_ck_bytes_ = 0;
-    for (const auto& p : plans_) if (p.stateful()) checkpoint_bytes_ += p.bytes_per_state;
+    /* One state per copy a looped core carries, one state alone otherwise
+     * (KVGroupPlan::ckpt_copies): a pass's stream is committed state a resume needs, a
+     * speculation factor block is not. */
+    for (const auto& p : plans_)
+        if (p.stateful()) checkpoint_bytes_ += p.bytes_per_state * p.ckpt_copies();
     /* Then the window behind a checkpoint, after the linear state (see has_window_snapshot). A
      * trunk's window rides in the slot whether or not linear state is beside it: a hit resumes at
      * a snapshot either way, and without the window there it could not resume at all. A drafter's
@@ -315,13 +358,31 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
     stage_bytes_ = 0;
     {
         int64_t lin = 0;
-        for (const auto& p : plans_) if (p.stateful() && !p.zero) lin += p.bytes_per_state;
+        /* A group whose copies are one stream per pass is left out, and the shortfall against
+         * `checkpoint_bytes_` below then leaves the stage unplanned for such a build. The reason
+         * is that one cut of a step snapshots one committed state: rad_ckpt_snap names a group
+         * and a layer, never a pass, so the passes past the first could only be filled from the
+         * live slots once the step had run past the checkpoint -- a blob holding one position
+         * for the first pass and another for the rest. Those builds take their tail snapshot at
+         * the chunk's end, where checkpoint_copy does walk every pass. Every other build sums
+         * exactly what it did before. */
+        for (const auto& p : plans_)
+            if (p.stateful() && !p.zero && p.state_passes <= 1) lin += p.bytes_per_state;
         if (cfg.ckpt_stage && cfg.prefill_span > 1 && cfg.prefill_tail_snapshot &&
             cfg.prefix_cache && cfg.checkpoint_slots != 0 && window_ck_bytes_ == 0 && lin > 0 &&
             lin == checkpoint_bytes_)
             stage_bytes_ = lin;
     }
     if (stage_bytes_ > 0) fixed += align_up(stage_bytes_, RAD_ALIGN_UNIT);
+    /* Named, because it is a plan an operator could otherwise only infer from a missing line: a
+     * looped build has no on-card snapshot stage, and resume still works through checkpoint_copy at
+     * the end of the chunk -- which carries every pass -- just not at a cut inside a spanned prefill. */
+    if (stage_bytes_ == 0 && cfg.loop_passes > 1 && cfg.ckpt_stage && cfg.prefill_span > 1 &&
+        cfg.prefill_tail_snapshot && cfg.prefix_cache && cfg.checkpoint_slots != 0 &&
+        window_ck_bytes_ == 0)
+        RAD_INFO("kv: no checkpoint stage for %d loop passes -- a cut inside a spanned prefill "
+                 "snapshots one position, and a pass past the first has no position there; the "
+                 "snapshot is taken at the chunk's end and carries every pass", cfg.loop_passes);
 
     fixed_ = fixed;
     ckpts_ = budget_ckpts;
@@ -1778,8 +1839,10 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
         return RAD_E_INVAL;
     }
 
-    /* One pitched copy per group: a sequence's state is one row per layer, layer_stride apart in
-     * the pool and packed in the slot. */
+    /* One pitched copy per group per copy: a sequence's state is one row per layer, layer_stride
+     * apart in the pool and packed in the slot. A group's copies follow one another, copy 0 first,
+     * so its first copy's rows sit at exactly the offsets they have always sat at and a build
+     * carrying one copy writes the same bytes in the same order. */
     int64_t off = 0;
     for (size_t g = 0; g < plans_.size(); ++g) {
         const KVGroupPlan& p = plans_[g];
@@ -1790,29 +1853,33 @@ int KVManager::checkpoint_copy(const int32_t* state_slots, int n_slots, int32_t 
                     (int)ck_slot, (int)g);
             return RAD_E_STATE;
         }
-        const int64_t nbytes = p.layer_bytes_per_state();
-        void* st = state_ptr((int32_t)g, 0, slot);
-        if (!st || p.n_layers <= 0) {
-            RAD_ERR("checkpoint %s slot %d: group %d has no address for state slot %d", dir,
-                    (int)ck_slot, (int)g, (int)slot);
-            return RAD_E_STATE;
+        const int64_t nbytes = p.layer_bytes_per_state(), span = p.n_seq_states();
+        const int64_t copies = p.ckpt_copies();
+        for (int64_t k = 0; k < copies; ++k) {
+            const int32_t phys = (int32_t)(slot + k * span);
+            void* st = state_ptr((int32_t)g, 0, phys);
+            if (!st || p.n_layers <= 0) {
+                RAD_ERR("checkpoint %s slot %d: group %d has no address for state slot %d", dir,
+                        (int)ck_slot, (int)g, (int)phys);
+                return RAD_E_STATE;
+            }
+            if (off + nbytes * p.n_layers > checkpoint_bytes_) {
+                RAD_ERR("checkpoint slot %d: the linear state needs more than the slot's %lld "
+                        "bytes a rank", (int)ck_slot, (long long)checkpoint_bytes_);
+                return RAD_E_STATE;
+            }
+            const int cs = save ? rad_memcpy_2d_async(ck + off, nbytes, st, p.layer_stride(),
+                                                      nbytes, p.n_layers, s)
+                                : rad_memcpy_2d_async(st, p.layer_stride(), ck + off, nbytes,
+                                                      nbytes, p.n_layers, s);
+            if (cs < 0) {
+                RAD_ERR("checkpoint %s slot %d: the device refused the copy of group %d "
+                        "(%lld rows of %lld bytes): %s", dir, (int)ck_slot, (int)g,
+                        (long long)p.n_layers, (long long)nbytes, rad_strerror(cs));
+                return cs;
+            }
+            off += nbytes * p.n_layers;
         }
-        if (off + nbytes * p.n_layers > checkpoint_bytes_) {
-            RAD_ERR("checkpoint slot %d: the linear state needs more than the slot's %lld bytes "
-                    "a rank", (int)ck_slot, (long long)checkpoint_bytes_);
-            return RAD_E_STATE;
-        }
-        const int cs = save ? rad_memcpy_2d_async(ck + off, nbytes, st, p.layer_stride(), nbytes,
-                                                  p.n_layers, s)
-                            : rad_memcpy_2d_async(st, p.layer_stride(), ck + off, nbytes, nbytes,
-                                                  p.n_layers, s);
-        if (cs < 0) {
-            RAD_ERR("checkpoint %s slot %d: the device refused the copy of group %d (%lld rows of "
-                    "%lld bytes): %s", dir, (int)ck_slot, (int)g, (long long)p.n_layers,
-                    (long long)nbytes, rad_strerror(cs));
-            return cs;
-        }
-        off += nbytes * p.n_layers;
     }
 
     /* Window section: window_blocks pages per snapshot group, page j at slot position j, each
@@ -1887,7 +1954,10 @@ void KVManager::ckpt_stage_layout(std::vector<int64_t>* off, std::vector<int64_t
         if (!p.stateful()) continue;
         (*off)[g] = at;
         (*lb)[g] = p.layer_bytes_per_state();
-        at += p.layer_bytes_per_state() * p.n_layers;
+        /* The group's rows are the copies its checkpoint carries, copy 0 first, which is what
+         * checkpoint_copy walks and what rad_ckpt_snap addresses as `off + layer * bytes`: it
+         * names a group and a layer, so the row it writes is always copy 0's. */
+        at += p.layer_bytes_per_state() * p.n_layers * p.ckpt_copies();
     }
 }
 
@@ -1899,14 +1969,24 @@ int KVManager::checkpoint_stage_rest(const int32_t* slots, int n, RadStream s,
     for (size_t g = 0; g < plans_.size(); ++g) {
         const KVGroupPlan& p = plans_[g];
         if (!p.stateful()) continue;
-        const int64_t nbytes = p.layer_bytes_per_state();
-        for (int64_t l = 0; l < p.n_layers; ++l) {
-            if (skip(g, l)) continue;
-            void* st = slots[g] >= 0 ? state_ptr((int32_t)g, (int32_t)l, slots[g]) : nullptr;
-            if (!st) return RAD_E_STATE;
-            RAD_TRY(rad_memcpy_async((char*)stage_ + off + l * nbytes, st, nbytes, s));
+        const int64_t nbytes = p.layer_bytes_per_state(), span = p.n_seq_states();
+        const int64_t copies = p.ckpt_copies();
+        for (int64_t k = 0; k < copies; ++k) {
+            const int32_t phys = slots[g] >= 0 ? (int32_t)(slots[g] + k * span) : -1;
+            for (int64_t l = 0; l < p.n_layers; ++l) {
+                /* `skip` answers for the row rad_ckpt_snap wrote, and that call has no copy to
+                 * name: the step snapshots copy 0 and leaves the rest to come from the live
+                 * slots here. A group whose copies are per-pass streams has no stage at all
+                 * (plan_groups sizes one only where every group's checkpoint is one state), so
+                 * this walk is still the one state it ever was for such a build. */
+                if (k == 0 && skip(g, l)) continue;
+                void* st = phys >= 0 ? state_ptr((int32_t)g, (int32_t)l, phys) : nullptr;
+                if (!st) return RAD_E_STATE;
+                RAD_TRY(rad_memcpy_async((char*)stage_ + off + (k * p.n_layers + l) * nbytes,
+                                         st, nbytes, s));
+            }
         }
-        off += nbytes * p.n_layers;
+        off += nbytes * p.n_layers * copies;
     }
     return RAD_OK;
 }
@@ -1984,13 +2064,23 @@ int KVManager::seed_window(uint64_t id, int64_t pos) {
     return RAD_OK;
 }
 
-/* Columns in a sequence's state_index row: three per copy when speculating. libr4d's anchor
- * scheme targets a paged state cache where a state's page moves by -1, 0 or +1 per step, so it
- * names each copy three times and picks a column at run time. Here a slot is fixed for the
- * sequence's life, so all three name the same slot. Column j names copy j * copies / width. */
+/* Two layouts for a sequence's state_index row, one per reason a group holds several copies
+ * (KVGroupPlan::state_copies).
+ *
+ * Speculation names each copy three times. libr4d's anchor scheme targets a paged state cache
+ * where a state's page moves by -1, 0 or +1 per step, so it names each copy three times and
+ * picks a column at run time. Here a slot is fixed for the sequence's life, so all three name
+ * the same slot, and column j names copy j * copies / width.
+ *
+ * A looped core's copies are not one state and its scratch: they are the states of different
+ * passes, and a pass reads one column and no other, so the row is one column per copy and
+ * column j names copy j. Repeating each one three times would widen every row by a factor no
+ * pass has a use for, and a generator's driver refuses a row wider than
+ * AudioDriver::kMaxStateWidth, which the flag's cap of eight passes stays inside. */
 int64_t KVManager::state_index_width(int32_t g) const {
     const KVGroupPlan* p = plan(g);
     if (!p || !p->stateful()) return 0;
+    if (p->state_passes > 1) return p->state_copies;
     return p->state_copies > 1 ? p->state_copies * 3 : 1;
 }
 
@@ -2000,10 +2090,13 @@ int KVManager::state_index_row(uint64_t seq, int32_t g, int32_t* out, int max) c
     const KVGroupPlan* p = plan(g);
     const int32_t base = state_slot(seq, g);
     const int64_t span = p ? p->n_seq_states() : 0, copies = p ? p->state_copies : 1;
+    const bool per_pass = p && p->state_passes > 1;
     const int n = (int)(w < (int64_t)max ? w : (int64_t)max);
     for (int j = 0; j < n; ++j) {
         /* No slot: -1 across the row, the pad every kernel tests for. */
-        out[j] = base < 0 ? -1 : (int32_t)(base + (int64_t)j * copies / w * span);
+        if (base < 0) { out[j] = -1; continue; }
+        out[j] = per_pass ? (int32_t)(base + (int64_t)j * span)
+                          : (int32_t)(base + (int64_t)j * copies / w * span);
     }
     return n;
 }
