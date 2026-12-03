@@ -381,6 +381,7 @@ foreach(t ${RAD_TESTS})
       add_test(NAME ${n} COMMAND ${n})
       set_tests_properties(${n} PROPERTIES
         LABELS gpu
+        RESOURCE_LOCK card
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
@@ -390,6 +391,7 @@ foreach(t ${RAD_TESTS})
       add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
       set_tests_properties(${n} PROPERTIES
         LABELS gpu
+        RESOURCE_LOCK card
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
@@ -402,6 +404,7 @@ foreach(t ${RAD_TESTS})
                                  ${RAD_PLUGIN_OUT}/kernels/libref.so)
       set_tests_properties(${n} PROPERTIES
         LABELS gpu
+        RESOURCE_LOCK card
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
@@ -413,6 +416,7 @@ foreach(t ${RAD_TESTS})
                                      ${RAD_PLUGIN_OUT}/kernels/libref.so halo)
       set_tests_properties(${n}_halo PROPERTIES
         LABELS gpu
+        RESOURCE_LOCK card
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
@@ -497,6 +501,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
     add_test(NAME sconv_device_test_card COMMAND sconv_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
     set_tests_properties(sconv_device_test_card PROPERTIES
       LABELS gpu
+      RESOURCE_LOCK card
       RUN_SERIAL TRUE
       SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
@@ -508,6 +513,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
              COMMAND sconv_device_test ${RAD_PLUGIN_OUT}/kernels/libhalo.so halo)
     set_tests_properties(sconv_device_test_halo_card PROPERTIES
       LABELS gpu
+      RESOURCE_LOCK card
       RUN_SERIAL TRUE
       SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
@@ -526,6 +532,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
     add_test(NAME l2clip_device_test_card COMMAND l2clip_device_test ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
     set_tests_properties(l2clip_device_test_card PROPERTIES
       LABELS gpu
+      RESOURCE_LOCK card
       RUN_SERIAL TRUE
       SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
@@ -537,6 +544,7 @@ if(RAD_HIP_FOUND AND (TARGET libr4d OR TARGET libhalo))
              COMMAND l2clip_device_test ${RAD_PLUGIN_OUT}/kernels/libhalo.so halo_rad_l2_clip)
     set_tests_properties(l2clip_device_test_halo_card PROPERTIES
       LABELS gpu
+      RESOURCE_LOCK card
       RUN_SERIAL TRUE
       SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
@@ -557,6 +565,7 @@ if(RAD_HIP_FOUND AND TARGET libref AND (TARGET libr4d OR TARGET libhalo))
                                           ${RAD_PLUGIN_OUT}/kernels/libref.so)
     set_tests_properties(posemb_device_test_card PROPERTIES
       LABELS gpu
+      RESOURCE_LOCK card
       RUN_SERIAL TRUE
       SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
@@ -568,6 +577,7 @@ if(RAD_HIP_FOUND AND TARGET libref AND (TARGET libr4d OR TARGET libhalo))
              ${RAD_PLUGIN_OUT}/kernels/libhalo.so ${RAD_PLUGIN_OUT}/kernels/libref.so --hw-only)
     set_tests_properties(posemb_device_test_halo_card PROPERTIES
       LABELS gpu
+      RESOURCE_LOCK card
       RUN_SERIAL TRUE
       SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
@@ -588,6 +598,7 @@ if(RAD_HIP_FOUND)
     add_test(NAME ${n}_card COMMAND ${n} -perf_)
     set_tests_properties(${n}_card PROPERTIES
       LABELS gpu
+      RESOURCE_LOCK card
       SKIP_RETURN_CODE 77
       TIMEOUT ${RAD_TEST_TIMEOUT}
       ENVIRONMENT "${RAD_TEST_CARD_ENV}")
@@ -755,6 +766,7 @@ if(RAD_HIP_FOUND AND TARGET r4d_selftest)
            COMMAND r4d_selftest ${RAD_PLUGIN_OUT}/kernels/libr4d.so)
   set_tests_properties(r4d_selftest PROPERTIES
     LABELS "slow;gpu"
+    RESOURCE_LOCK card
     TIMEOUT 2400
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
 endif()
@@ -796,6 +808,7 @@ if(RAD_HIP_FOUND AND TARGET device_test)
   add_test(NAME device_test_nosvm COMMAND device_test -perf_)
   set_tests_properties(device_test_nosvm PROPERTIES
     LABELS gpu
+    RESOURCE_LOCK card
     SKIP_RETURN_CODE 77
     TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "${RAD_TEST_CARD_ENV};HSA_USE_SVM=0")
@@ -812,6 +825,7 @@ if(RAD_HIP_FOUND)
       add_test(NAME ${n}_hostkargs COMMAND ${n} --host-kargs -perf_)
       set_tests_properties(${n}_hostkargs PROPERTIES
         LABELS gpu
+        RESOURCE_LOCK card
         SKIP_RETURN_CODE 77
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
@@ -1368,7 +1382,7 @@ if(TARGET nemotron35_device_test)
   if(TARGET libr4d)
     add_dependencies(nemotron35_device_test libr4d)
     add_test(NAME nemotron35_device_test_card COMMAND nemotron35_device_test)
-    set_tests_properties(nemotron35_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
+    set_tests_properties(nemotron35_device_test_card PROPERTIES LABELS "gpu" RESOURCE_LOCK card RUN_SERIAL TRUE
       ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 180)
   endif()
 endif()
@@ -1380,7 +1394,7 @@ if(TARGET r4d_ggml_wmma_device_test)
   if(TARGET libr4d)
     add_dependencies(r4d_ggml_wmma_device_test libr4d)
     add_test(NAME r4d_ggml_wmma_device_test_card COMMAND r4d_ggml_wmma_device_test)
-    set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
+    set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu" RESOURCE_LOCK card RUN_SERIAL TRUE
       ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
   endif()
 endif()
@@ -1391,7 +1405,7 @@ if(TARGET r4d_bf16_capacity_test)
   if(TARGET libr4d)
     add_dependencies(r4d_bf16_capacity_test libr4d)
     add_test(NAME r4d_bf16_capacity_test_card COMMAND r4d_bf16_capacity_test)
-    set_tests_properties(r4d_bf16_capacity_test_card PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
+    set_tests_properties(r4d_bf16_capacity_test_card PROPERTIES LABELS "gpu" RESOURCE_LOCK card RUN_SERIAL TRUE
       ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};RAD_TEST_CPU_BUDGET=0" TIMEOUT 300)
   endif()
 endif()
