@@ -104,9 +104,9 @@ curl -sf http://127.0.0.1:8000/metrics | grep loop_adapter
 | CLI & config | `core/config.cpp` | `--loop-adapter <dir>` and `--loop-passes <1..max_passes>`; validates `--loop-passes <= 4` when a speculative draft window is active (`sidx_stride <= 25` fused launcher ceiling). |
 | Adapter loader | `core/loop/loop_adapter.h`, `core/loop/loop_adapter.cpp` | Parses `ckpt_final.json` and `ckpt_final.safetensors`, packs core/coda LoRA pools, entry/mixer factors, and `workspace_gate_scale`/`anchor` weights, computes salted prefix digest, and skips `dflash_bridges` with a warning on MTP-drafting models. |
 | Per-pass KV & GDN state | `core/mem/kv.h`, `core/mem/kv.cpp`, `core/engine_bringup.cpp` | Allocates `passes * (spec ? 2 : 1)` GDN/conv `state_copies`, `kv_attn_p1..p(T-1)` paged attention groups, multi-pass `checkpoint_copy`, and salted prefix-cache chains; supports `num-speculative-tokens > 0` for `loop-passes <= 4`. |
-| Looped core execution | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`, `arch/common/rad_block_loop_lora.h`, `arch/common/rad_block_attn_gated_q.h`, `arch/common/rad_block_gdn_q.h`, `arch/common/rad_block_moe_q.h` | Runs layers `16..32` for `T` passes (pass 0 on base weights, passes `1..T-1` with workspace entry/mixer + per-pass LoRA deltas) followed by `8` coda layers (`32..40`), with TP2 sharding across uneven `shared_expert` splits and `w.attn` activation routing for `o_proj`. |
-| GPU & CPU kernels | `libr4d/r4d_rows.cpp`, `libr4d/r4d_hip.hip`, `libref/ref_rows.cpp`, `core/build/rad_bufplan.cpp` | Adds `row_rms_bf16` (`r4d_selftest --case row_rms_bf16`) and exempts `RAD_BUF_DERIVED` in `plan_level` so `projection_on` emits zero activation-arena level warnings. |
-| Server, metrics & UI | `core/server/iface.h`, `core/server/adapters.h`, `core/server/admin.cpp`, `core/server/metrics.cpp`, `core/diag/diagnose.cpp`, `dashboard/`, `core/server/dashboard_page.h` | Exposes `loop_adapter` on `/stats` and `/server_info`, `radiance:loop_adapter_*` gauges on `/metrics`, `loop-*` fields in `radiance diagnose`, and a conditional dashboard badge. |
+| Looped core execution | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`, `arch/common/rad_block_loop_lora.h`, `arch/common/rad_block_attn_gated_q.h`, `arch/common/rad_block_gdn_q.h`, `arch/common/rad_block_moe_q.h` | Runs layers `16..32` for `T` passes (pass 0 on base weights, passes `1..T-1` with workspace entry/mixer + per-pass LoRA deltas) followed by `8` coda layers (`32..40`), grouping same-input `lora_shrink` projections (`210 -> 156` declared sites/step), with TP2 sharding across uneven `shared_expert` splits and `w.attn` activation routing for `o_proj`. |
+| GPU & CPU kernels | `libr4d/r4d_rows.cpp`, `libr4d/r4d_hip.hip`, `libr4d/r4d_lora_bf16.hip`, `libref/ref_rows.cpp`, `core/build/rad_bufplan.cpp` | Adds `row_rms_bf16` (`r4d_selftest --case row_rms_bf16`), skips the `lora_shrink` slot scan when `S == 1`, and exempts `RAD_BUF_DERIVED` in `plan_level` so `projection_on` emits zero activation-arena level warnings. |
+| Server, metrics & UI | `core/server/iface.h`, `core/server/adapters.h`, `core/server/admin.cpp`, `core/server/metrics.cpp`, `core/diag/diagnose.cpp`, `dashboard/`, `core/server/dashboard_page.h` | Exposes `loop_adapter` on `/stats` and `/server_info`, `radiance:loop_adapter_*` gauges on `/metrics`, `loop-*` fields in `radiance diagnose`, and a `T=` header chip + Details `MiB` readout. |
 
 ---
 
@@ -137,14 +137,14 @@ On `qwen3.8-next-flash-iqr-v4.rad`, `looped_T2_spec` closes ~`78%` of the `-8.59
 
 | Metric | `baseline_stock` | `patched_off` | `looped_T1` (spec=5) | `looped_T2` (spec=0) | **`looped_T2_spec` (spec=5)** | `looped_T3_spec` (spec=5) |
 |---|---:|---:|---:|---:|---:|---:|
-| `cold_32k` prefill (`tok/s`) | `7,378.9` | `5,820.7` | `7,001.5` | `4,671.5` | `4,472.3` | `3,219.9` |
-| `single_decode_1k` (`tok/s`) | `220.36` | `219.80` | `183.63` | `60.86` | **`123.64`** | `76.76` |
-| `batch3_decode` aggregate (`tok/s`) | `477.76` | `432.92` | `391.84` | `142.68` | **`255.91`** | `154.73` |
-| `step_ms_decode_best` (`ms`) | `11.20` | `11.84` | `13.41` | `16.10` | `21.19` | `29.14` |
-| `draft_accept` | `0.676` | `0.591` | `0.595` | `0.0` | `0.602` (`0.665–0.699` full eval) | `0.609` (`0.689` HE+) |
+| `cold_32k` prefill (`tok/s`) | `7,378.9` | `5,820.7` | `7,031.2` | `4,671.5` | `4,601.5` | `3,219.9` |
+| `single_decode_1k` (`tok/s`) | `220.36` | `219.80` | `187.51` | `60.86` | **`123.44`** | `76.76` |
+| `batch3_decode` aggregate (`tok/s`) | `477.76` | `432.92` | `372.45` | `142.68` | **`254.43`** | `154.73` |
+| `step_ms_decode_best` (`ms`) | `11.20` | `11.84` | `13.37` | `16.10` | `21.06` | `29.14` |
+| `draft_accept` | `0.676` | `0.591` | `0.569` | `0.0` | `0.580` (`0.665–0.699` full eval) | `0.609` (`0.689` HE+) |
 | KV cache / card (`GiB`) | `4.63` | `4.63` | `4.63` | `5.43` | `6.10` | `7.56` |
 | `experts-from-host` / rank (`GiB`) | `6.78` | `6.78` | `6.80` | `7.41` | `8.88` | `10.78` |
-| `VmRSS` / `VmSwap` | `27.42 GB` / `0 kB` | `27.41 GB` / `0 kB` | `28.42 GB` / `0 kB` | `32.97 GB` / `0 kB` | `36.56 GB` / `0 kB` | `40.91 GB` / `0 kB` |
+| `VmRSS` / `VmSwap` | `27.42 GB` / `0 kB` | `27.41 GB` / `0 kB` | `28.43 GB` / `0 kB` | `32.97 GB` / `0 kB` | `36.63 GB` / `0 kB` | `40.91 GB` / `0 kB` |
 
 ---
 
@@ -153,5 +153,5 @@ On `qwen3.8-next-flash-iqr-v4.rad`, `looped_T2_spec` closes ~`78%` of the `-8.59
 1. **`dflash_bridges` skipped**: The adapter checkpoint includes 9 `dflash_bridges` tensors for DFlash drafters; `qwen4exp` drafts with its built-in MTP head and skips them cleanly.
 2. **Speculative ceiling (`--loop-passes <= 4`)**: Fused GDN update launchers bound `sidx_stride <= 25` (`6` columns per pass with speculation), so `--loop-passes > 4` with speculation is refused at declare.
 3. **`F32 -> BF16` `scale_rows` narrowing**: The workspace entry narrows `row_rms` from `F32` to `BF16` (`~4e-3` rel) because `scale_rows` constrains `s` to the stream dtype.
-4. **GPU CTest timeouts**: Under `ctest -L gpu` (`RESOURCE_LOCK card`), `device_test_{card,nosvm,hostkargs}` and `r4d_selftest` hit their CTest timeouts while `27/31` GPU tests (including `mem_test_card`) pass.
+4. **GPU CTest status**: `kbench` (`61.67 s`), `mem_test_card`, and `27/31` GPU tests pass; `device_test_{card,nosvm,hostkargs}` still time out at `120 s` inside `a_copy_issued_after_a_pause_finds_the_record_written_for_it` (`device_test` fast passes in `27.23 s`).
 5. **Host suite**: `ctest -L fast -j 8` passes `235/235` under `ROCR_VISIBLE_DEVICES=99` (with `runtime_test` sensitive to `RAD_TEST_CPU_BUDGET=10` only when heavily oversubscribed by concurrent builds).
