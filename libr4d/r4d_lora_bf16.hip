@@ -471,9 +471,16 @@ __global__ __launch_bounds__(kShThreads) void lora_shrink_wmma_kernel(ShrinkTArg
         const int jj = i / kShMT, mm = i - jj * kShMT, jg = jt * kShJT + jj;
         const int s = sh_slot[mm];
         if (s < 0 || jg >= A.R) continue;
+        /* `A.S == 1` says every in-range slot is 0, so `distinct_slots` returned the one entry
+         * `sh_list[0] = 0`, `z_fan` clamped `Z` to `S` (`:954`), the arrival gate left `z = 0`, and
+         * the pass's row index is `r = 0` without the scan and `0 % 1 == 0` without the modulo.
+         * The same `v` in the same order; the reduction pass itself is the `ks` split's summation
+         * order (`:36-42`) and stays. */
         int r = 0;
-        while (sh_list[r] != s) ++r;
-        if (r % T.Z != z) continue;                    /* another block's pass */
+        if (A.S != 1) {
+            while (sh_list[r] != s) ++r;
+            if (r % T.Z != z) continue;                /* another block's pass */
+        }
         const long long o = (long long)(m0 + mm) * A.R + jg, pl = (long long)T.M * A.R;
         float v = T.part[o];
         for (int q = 1; q < T.ks; ++q) v = v + T.part[(long long)q * pl + o];
