@@ -174,11 +174,15 @@ int plan_level(const Program& full, const Program& probe, int64_t rows, ArenaLev
             return refuse(fmt("buffer %zu is '%s' in the real declare and '%s' in the sizing one",
                               i, fb.name.c_str(), pb.name.c_str()));
         /* Only the rows may shrink. Every other extent is a stride some kernel was resolved
-         * against at the real size. */
-        for (uint32_t d = 1; d < f.rank; ++d)
-            if (f.shape[d] != q.shape[d])
-                return refuse(fmt("buffer '%s' changes extent %u (%lld to %lld) with the step size",
-                                  fb.name.c_str(), d, (long long)f.shape[d], (long long)q.shape[d]));
+         * against at the real size -- except on a derived buffer: the core computes it from the
+         * current batch at the current level before any reader touches it (RadBufDecl::derive,
+         * abi/rad_builder.h:566, "computed once per step by the core from the batch", spec §8),
+         * so nothing sized at the real extent survives a level change inside it. */
+        if (f.kind != RAD_BUF_DERIVED)
+            for (uint32_t d = 1; d < f.rank; ++d)
+                if (f.shape[d] != q.shape[d])
+                    return refuse(fmt("buffer '%s' changes extent %u (%lld to %lld) with the step size",
+                                      fb.name.c_str(), d, (long long)f.shape[d], (long long)q.shape[d]));
         if (f.rank > 0 && q.shape[0] > f.shape[0])
             return refuse(fmt("buffer '%s' is larger for a smaller step (%lld rows to %lld)",
                               fb.name.c_str(), (long long)f.shape[0], (long long)q.shape[0]));

@@ -331,6 +331,87 @@ TEST(a_smaller_step_packs_its_transients_lower_and_keeps_the_fixed_region) {
     CHECK_EQ(plan_level(full, grew, 256, &lv, &why), RAD_E_STATE);
 }
 
+/* A derived buffer's non-row extents may change with the step. The core computes it from the
+ * current batch at the current level before any reader touches it (RadBufDecl::derive,
+ * abi/rad_builder.h:566: "computed once per step by the core from the batch", spec §8), so no
+ * stride resolved at the real size survives inside it -- unlike a transient or persistent one,
+ * whose every other extent is a stride a kernel was resolved against. `projection_on`
+ * (arch/common/rad_block_hc.h:440-457) is exactly this: [2, max_tok] with the step in dim 1. */
+TEST(a_derived_buffer_may_change_a_non_row_extent_at_a_smaller_step) {
+    auto mk = [](int64_t tok) {
+        Program p;
+        p.buffers.emplace_back();
+        p.ops.resize(4);
+        BufferInfo m = make_buf("projection_on", 2 * tok * 4, RAD_BUF_DERIVED, 1, 3);
+        m.decl.dtype = RAD_I32;
+        m.decl.rank  = 2;
+        m.decl.shape[0] = 2;                 /* the two planes */
+        m.decl.shape[1] = tok;               /* the step extent, in dim 1 */
+        m.decl.derive = "projection_on_rows";
+        p.buffers.push_back(m);
+        return p;
+    };
+    Program full = mk(4096);
+    CHECK_OK(plan_buffers(full));
+    Program probe = mk(256);
+    ArenaLevel lv;
+    std::string why;
+    CHECK_OK(plan_level(full, probe, 256, &lv, &why));
+    CHECK_EQ(lv.rows, 256);
+    /* Derived is not transient, so the level keeps the real plan's place and full size. */
+    CHECK_EQ(lv.offset[1], full.buffers[1].arena_offset);
+    CHECK_EQ(lv.decl[1].shape[0], full.buffers[1].decl.shape[0]);
+    CHECK_EQ(lv.decl[1].shape[1], full.buffers[1].decl.shape[1]);
+    CHECK_EQ(lv.end, full.arena_bytes);
+    /* The rows rule is untouched for a derived buffer as well: a rank-1 derived buffer may
+     * shrink its rows for a smaller step, and still may not grow them. */
+    auto mkrows = [](int64_t tok) {
+        Program p;
+        p.buffers.emplace_back();
+        p.ops.resize(4);
+        BufferInfo m = make_buf("on_rows", tok * 4, RAD_BUF_DERIVED, 1, 3);
+        m.decl.dtype = RAD_I32;
+        m.decl.rank  = 1;
+        m.decl.shape[0] = tok;
+        m.decl.derive = "projection_on_rows";
+        p.buffers.push_back(m);
+        return p;
+    };
+    Program rows_full = mkrows(4096);
+    CHECK_OK(plan_buffers(rows_full));
+    Program rows_probe = mkrows(256);
+    CHECK_OK(plan_level(rows_full, rows_probe, 256, &lv, &why));
+    Program rows_grew = mkrows(8192);
+    CHECK_EQ(plan_level(rows_full, rows_grew, 256, &lv, &why), RAD_E_STATE);
+    CHECK(why.find("larger for a smaller step") != std::string::npos);
+}
+
+/* The exemption is exactly `kind == RAD_BUF_DERIVED`: a persistent buffer holds an earlier step's
+ * data and a transient one shares storage resolved at the real stride, so both still refuse the
+ * same change with the same words. */
+TEST(a_persistent_or_transient_buffer_still_refuses_a_non_row_extent_change) {
+    for (const int kind : { RAD_BUF_PERSIST, RAD_BUF_TRANSIENT }) {
+        auto mk = [kind](int64_t tok) {
+            Program p;
+            p.buffers.emplace_back();
+            p.ops.resize(4);
+            BufferInfo b = make_buf("x", 2 * tok * 4, kind, 1, 3);
+            b.decl.rank  = 2;
+            b.decl.shape[0] = 2;
+            b.decl.shape[1] = tok;
+            p.buffers.push_back(b);
+            return p;
+        };
+        Program full = mk(4096);
+        CHECK_OK(plan_buffers(full));
+        Program probe = mk(256);
+        ArenaLevel lv;
+        std::string why;
+        CHECK_EQ(plan_level(full, probe, 256, &lv, &why), RAD_E_STATE);
+        CHECK_EQ(why, std::string("buffer 'x' changes extent 1 (4096 to 256) with the step size"));
+    }
+}
+
 TEST(unknown_liveness_is_conservative) {
     Program p;
     p.buffers.emplace_back();
