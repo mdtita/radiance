@@ -231,13 +231,16 @@ struct LoopLora {
      * member at `group_slot` 0 is its leader: it declares `lora_shrink` with `R = rank * group_n`
      * and the shared scratch `[t_rows][rank * group_n]`, whose column block
      * `[group_slot * rank, (group_slot + 1) * rank)` each member's `lora_expand` reads as its own
-     * `[rows][rank]` `t`. The summation order is `sh_plan(K, rank * group_n)`'s, a function of K
-     * and R alone and never of M or of the group's position: at K 2560 every group size from 1 to 3
-     * gives `ks = 5`, `spb = 16`, the same 16-step waves and the same partial-reduction pass a
-     * single site of R 16 gets, so each site's per-(m, j) bytes are unchanged. Both ends resolve
-     * the same `lora_shrink_wmma*` + `lora_expand_tiled` rows at every M as an ungrouped entry
-     * (the entry point's branches stay dtype/group only, libr4d/r4d_lora_bf16.hip:1086-1088); the
-     * grouping is a declare-time extent, not a new op and not an ABI field. */
+     * `[rows][rank]` `t`. The summation order is `sh_plan(K, rank * group_n, S)`'s, a function of
+     * K, R and S alone and never of M or of the group's position: the family declares `S = 1`, so
+     * every group size from 1 to 3 gets `ks = 1` -- one block's four waves summed in LDS straight
+     * into `t`, with no `part[]` round-trip, no arrival counter and no `__threadfence()` on the
+     * row's tail. An `S > 1` pool at K 2560 still gives `ks = 5`, `spb = 16`, as does a single
+     * site of R 16; the grouped rows' `t[j0..j0 + 15]` slice still sits at `[m][j0..j0 + 15]`, and
+     * `lora_expand_tiled` reads exactly that slice for its `t[m][j]`. Both ends resolve the same
+     * `lora_shrink_wmma*` + `lora_expand_tiled` rows at every M as an ungrouped entry (the entry
+     * point's branches stay dtype/group/S only, libr4d/r4d_lora_bf16.hip); the grouping is a
+     * declare-time extent, not a new op and not an ABI field. */
     int64_t group_n = 1;               /* sites sharing this shrink; 1 = no group */
     int64_t group_slot = 0;            /* this site's index in the run, 0 = the leader */
 

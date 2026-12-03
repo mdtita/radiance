@@ -33,10 +33,11 @@
  *     spread over blockIdx.z when the grid is small, which decides which block runs a pass, never
  *     its arithmetic.
  *   - Shrink is WMMA bf16 (16 x 16 x 16) with the pool fragment as the A operand and x as B, so a
- *     lane's accumulator is one row. Its order is fixed by K and R alone: K in 32-wide steps, a
+ *     lane's accumulator is one row. Its order is fixed by K, R and S alone: K in 32-wide steps, a
  *     block's steps split over its 4 waves (wave w takes every 4th), the waves summed 0..3 in LDS,
  *     and for a long K the steps split over KS blocks whose f32 partials the last to arrive sums
- *     0..KS-1 (sh_plan). fp8 and i8 codes are exact in bf16 and feed the WMMA as codes; each step's
+ *     0..KS-1 (sh_plan); KS is 1 for a single-slot pool (S == 1), whose wave sum goes straight to
+ *     t. fp8 and i8 codes are exact in bf16 and feed the WMMA as codes; each step's
  *     partial is scaled by its group's f32 scale, which needs the group to be whole steps (a
  *     multiple of 32, or one group across K). Every rounding is a sum or product of the contract's
  *     terms, so the result is inside the scalar row's (K + 2) 2^-24 sum|terms| bound.
@@ -369,7 +370,8 @@ __device__ __forceinline__ lr_v8f wmma_bf16(lr_v8s a, lr_v8s b, lr_v8f c) {
  *              bf16:  acc = wmma(A1, X1, wmma(A0, X0, acc))
  *              coded: acc = acc + scale(m, group of i) * wmma(A1, X1, wmma(A0, X0, 0))
  *   block:   v = ((w0 + w1) + w2) + w3
- *   t:       v of the single block, or ((p0 + p1) + ...) + p[ks-1] over the K splits
+ *   t:       v of the single block (ks == 1, any S == 1 pool), or ((p0 + p1) + ...) + p[ks-1]
+ *            over the K splits
  *
  * x of a row that is not in the pass is a zero fragment and its column of the WMMA is never
  * stored; a WMMA's output column depends on that column of B alone, so it cannot reach the rows
@@ -929,17 +931,21 @@ static int shrink_scalar(const ShrinkArgs& P, int adt, int64_t M, RadStream stre
 
 /* ---------------------------------------------------------------- the tiled rows' plans (host) */
 
-/* The shrink split, from K and R alone and never M, because it is the summation order. A row tile
- * covers ceil(R / 16) j tiles; at decode that tile is the whole grid, so K is split until j tiles
- * times splits reach kShFill blocks, but never below 16 steps (512 k) a block, past which the
- * partials' traffic and the arrival outweigh what the extra blocks read. The split is rounded so
- * no block is left without a step. E.g. K 2048 R 48 -> 3 x 4 blocks; K 6144 R 16 -> 1 x 12. */
+/* The shrink split, from K, R and S alone and never M, because it is the summation order. A row
+ * tile covers ceil(R / 16) j tiles; at decode that tile is the whole grid, so K is split until j
+ * tiles times splits reach kShFill blocks, but never below 16 steps (512 k) a block, past which
+ * the partials' traffic and the arrival outweigh what the extra blocks read. The split is rounded
+ * so no block is left without a step. A single-slot pool (S == 1, what the loop adapter declares)
+ * never splits K: one block's wave sum is `t` directly (the `T.ks == 1` arm of the store), so no
+ * `part[]` round-trip, no arrival counter and no `__threadfence()` sits on the row's tail, and
+ * the serial depth is nsteps / kShWaves steps -- a function of K alone. E.g. K 2048 R 48 S 4 ->
+ * 3 x 4 blocks; K 6144 R 16 S 4 -> 1 x 12; K 2560 R 48 S 1 -> 3 x 1. */
 struct ShPlan { int jt, ks, spb, nsteps; };
-static ShPlan sh_plan(int64_t K, int64_t R) {
+static ShPlan sh_plan(int64_t K, int64_t R, int64_t S) {
     ShPlan p;
     p.nsteps = (int)((K + kShStep - 1) / kShStep);
     p.jt = (int)((R + kShJT - 1) / kShJT);
-    int ks = (kShFill + p.jt - 1) / p.jt;
+    int ks = S == 1 ? 1 : (kShFill + p.jt - 1) / p.jt;
     const int kmax = (p.nsteps + kShSplitMin - 1) / kShSplitMin;
     if (ks > kmax) ks = kmax;
     if (ks < 1) ks = 1;
@@ -1094,7 +1100,7 @@ int r4d_rad_lora_shrink_wmma(const RadArgs* a, RadStream stream) {
     if (adt != kBF16 && P.group % kShStep != 0 && P.group < P.K)
         return shrink_scalar(P, adt, M, stream);
 
-    const ShPlan pl = sh_plan(P.K, P.R);
+    const ShPlan pl = sh_plan(P.K, P.R, P.S);
     const int64_t rt = (M + kShMT - 1) / kShMT;
     if (rt > 65535 || (int64_t)pl.jt * pl.ks > 0x7fffffff) return RAD_E_SHAPE;
     ShrinkTArgs T{};
@@ -1125,15 +1131,16 @@ int r4d_rad_lora_shrink_wmma(const RadArgs* a, RadStream stream) {
 }
 
 /* The K split's partials, sized at declare for the band's widest M (the core calls this with it).
- * f16 / f32 activations run the scalar kernel and need none. */
+ * f16 / f32 activations run the scalar kernel and need none, and an S == 1 pool never splits K,
+ * so it needs none either. */
 int64_t r4d_rad_lora_shrink_wmma_scratch(const RadArgs* a) {
     using namespace r4d_lora;
     const int64_t M = rad_args_geti_or(a, "M", 0), K = rad_args_geti_or(a, "K", 0);
-    const int64_t R = rad_args_geti_or(a, "R", 0);
-    if (M <= 0 || K <= 0 || R <= 0 || K > 0x7fffffff || R > (1 << 16)) return 0;
+    const int64_t R = rad_args_geti_or(a, "R", 0), S = rad_args_geti_or(a, "S", 0);
+    if (M <= 0 || K <= 0 || R <= 0 || S <= 0 || K > 0x7fffffff || R > (1 << 16)) return 0;
     const char* d = rad_args_gets(a, "dtype");
     if (d && (rad_dtype_parse(d) == RAD_F16 || rad_dtype_parse(d) == RAD_F32)) return 0;
-    return sh_part_bytes(M, R, sh_plan(K, R));
+    return sh_part_bytes(M, R, sh_plan(K, R, S));
 }
 
 /* The tiled expand: one block a (128 columns, 32 rows), the grid a function of M's tiles. */

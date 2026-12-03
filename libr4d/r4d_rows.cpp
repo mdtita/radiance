@@ -11620,12 +11620,13 @@ R4D_ROT_QK_ROWS(i6r, I6r, "6")
   ROW(cLoraExpand), NOTUNE,
   nullptr, nullptr, r4d_rad_lora_expand },
 /* Runtime LoRA, the tiled rows. The grid is row tiles, a tile of base rows leaves on one ballot,
- * and a mixed tile runs one pass per distinct slot; shrink's summation order is fixed by K and R
- * (sh_plan), and expand computes the scalar row's bytes. The shrink split keeps its partials in the
- * op's scratch (the hook sizes it for the band) and its arrival counters in a block keyed on `t`. */
+ * and a mixed tile runs one pass per distinct slot; shrink's summation order is fixed by K, R and
+ * S (sh_plan), and expand computes the scalar row's bytes. The shrink split keeps its partials in
+ * the op's scratch (the hook sizes it for the band) and its arrival counters in a block keyed on
+ * `t`; an S == 1 pool takes no split, so its hook asks for no scratch. */
 { "lora_shrink_wmma", "lora_shrink", "gemm",
   "t = x A[slot]^T per row, base rows untouched: WMMA bf16 over 16-row x 16-j tiles, K in 32-wide "
-  "steps over 4 waves and a K split fixed by K and R, one pass a distinct slot of a tile",
+  "steps over 4 waves and a K split fixed by K, R and S, one pass a distinct slot of a tile",
   "any M and K, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of a and t honoured, "
   "16-byte loads where the rows are aligned",
   "bf16 a; bf16 lora_a; i32 slot; f32 t",

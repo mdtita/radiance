@@ -266,7 +266,7 @@ int     r4d_rad_norm_add_norm_route_i8g_bf16(const RadArgs*, RadStream);
 int     r4d_rad_join_add_scale_bf16     (const RadArgs*, RadStream);
 int     r4d_rad_expert_scale_bf16       (const RadArgs*, RadStream);
 /* Runtime LoRA's two halves, each row's adapter named by its slot (r4d_lora_bf16.hip): the scalar
- * rows, and the tiled rows (a WMMA shrink over row tiles with a K split fixed by K and R, its
+ * rows, and the tiled rows (a WMMA shrink over row tiles with a K split fixed by K, R and S, its
  * partials in the op's scratch, and an expand that stages B[s] in LDS for a tile of rows). */
 int     r4d_rad_lora_shrink             (const RadArgs*, RadStream);
 int     r4d_rad_lora_expand             (const RadArgs*, RadStream);
