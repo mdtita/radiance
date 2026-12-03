@@ -996,9 +996,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (h) rad_buf_concurrent(b, h);
             return h;
         };
-        const int64_t n_core = (int64_t) core_layers.size()
-                                   ? (int64_t) [&]{ int64_t n = 0; for (int64_t l : core_layers)
-                                         n += (int64_t) LP.sites[(size_t) l].size(); return n; }() : 0;
+        int64_t n_core = 0;
+        for (int64_t l : core_layers) n_core += (int64_t) LP.sites[(size_t) l].size();
         int64_t n_coda = 0;
         for (int64_t l : coda_layers) n_coda += (int64_t) LP.sites[(size_t) l].size();
         /* `a` is rank 3 [n_sites][rank][K_pitch] so the read honours a pitch; `b` is rank 1 dense,
@@ -2678,7 +2677,7 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         RAD_ISSUE_N(c, m.loop.op_add, T, brows(m.loop.gs, T), brows(m.loop.gn, T),
                     brows(m.loop.sum, T));
         RAD_ISSUE_N(c, m.loop.op_scl, T, brows(m.loop.sum, T), brow_slice(m.loop.rsb, 0, T, 1),
-                    brows(m.b_h, T));
+                    RAD_NONE, brows(m.b_h, T));
         /* The entry's rank-128 patch, over the two normalised streams as one K = 2 * HC row -- the
          * reason the entry factor is stored [rank][2 * HC] and the reason both halves live in one
          * buffer at all. */

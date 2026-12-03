@@ -898,7 +898,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         for (int si = 0; si < Config::kSites && !c.loop_lora.empty(); ++si) {
             if (si && !sum[si]) continue;               /* a shared site may be absent */
             if ((si == Config::kSiteShGate || si == Config::kSiteShUp) && c.n_ff_shared > 0 &&
-                sum[si] >= c.n_ff_shared && sum[si] % c.n_ff_shared == 0)
+                ((c.shared_hi > 0 && sum[si] >= c.shared_hi) ||
+                 (c.shared_hi <= 0 && sum[si] >= c.n_ff_shared && sum[si] % c.n_ff_shared == 0)))
                 continue;
             if (sum[si] == want[si]) continue;
             fprintf(stderr, "radiance: layer %d's loop adapter covers %lld of the %lld columns of %s "

@@ -225,9 +225,11 @@ struct AttnGatedQ {
     int declare_lora_sites(RadBuilder* b, int64_t rows, int world_rank,
                            LoopLora sq, LoopLora sk, LoopLora sv, LoopLora so,
                            int* skipped = nullptr) {
-        struct Pick { LoopLora* s; const LinearQ* lin; const char* tag; rad_buf y; };
-        const Pick pick[4] = { { &sq, &qg, "q_proj", w.qg }, { &sk, &kp, "k_proj", w.k },
-                               { &sv, &vp, "v_proj", w.v }, { &so, &o,  "o_proj", w.h.x } };
+        struct Pick { LoopLora* s; const LinearQ* lin; const char* tag; const ActQ& act; rad_buf y; };
+        const Pick pick[4] = { { &sq, &qg, "q_proj", w.h,    w.qg  },
+                               { &sk, &kp, "k_proj", w.h,    w.k   },
+                               { &sv, &vp, "v_proj", w.h,    w.v   },
+                               { &so, &o,  "o_proj", w.attn, w.h.x } };
         for (const Pick& e : pick) {
             LoopLora& s = *e.s;
             if (s.a == RAD_BUF_NONE) continue;
@@ -239,10 +241,11 @@ struct AttnGatedQ {
             /* The activation the shrink will read, named at declare so the plan keeps the plane
              * alive as long as the passes need it. It is not `y`: for an fp8 trunk the issue at the
              * foot of this file hands `lora_shrink` the quantised code and its scale off the block
-             * input (`w.h.q`, `w.h.s`), and `y` is this projection's own output. One call to the
-             * one function the issue calls, so the two cannot answer differently. */
+             * input (`w.h.q`, `w.h.s`, or `w.attn` for `o_proj`), and `y` is this projection's own
+             * output. One call to the one function the issue calls, so the two cannot answer
+             * differently. */
             {
-                const LoopLoraActPlane pl = loop_lora_act_plane(L, w.h, rows);
+                const LoopLoraActPlane pl = loop_lora_act_plane(L, e.act, rows);
                 s.x_read  = pl.x;
                 s.xs_read = pl.xs;
             }
@@ -293,11 +296,11 @@ struct AttnGatedQ {
      * to this site's own block in both layouts (rank 3 padded `a`, dense `b` and `scale`), which
      * is what keeps the declared extents inside the pool and the element count equal to what
      * `lora_shrink` and `lora_expand` ask for. */
-    void issue_site(RadCtx* c, const LoopLora& s, const LinearQ& L, int pass,
+    void issue_site(RadCtx* c, const LoopLora& s, const LinearQ& L, const ActQ& act, int pass,
                     int64_t rows, rad_buf y) const {
         if (pass == 0 || s.op_shrink == RAD_OP_NONE || rows <= 0) return;
         RadOperand x{}, xs{};
-        loop_lora_act(g, L, w.h, 0, rows, &x, &xs);   /* the plane its GEMM actually read */
+        loop_lora_act(g, L, act, 0, rows, &x, &xs);   /* the plane its GEMM actually read */
         issue_loop_lora(c, &s, (int) rows, 0, x, xs, brows(y, rows),
                         pass >= 1 ? (int) (pass - 1) : 0);
     }
@@ -845,9 +848,9 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     /* The three input projections' sites, each beside the GEMM whose output it corrects. Pass 0
      * issues none -- the core's first pass runs the base weights alone -- so these run on the
      * extra passes and in the coda. */
-    issue_site(c, lo_q, qg, pass, T, w.qg);
-    issue_site(c, lo_k, kp, pass, T, w.k);
-    issue_site(c, lo_v, vp, pass, T, w.v);
+    issue_site(c, lo_q, qg, w.h, pass, T, w.qg);
+    issue_site(c, lo_k, kp, w.h, pass, T, w.k);
+    issue_site(c, lo_v, vp, w.h, pass, T, w.v);
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);
 
@@ -1110,7 +1113,7 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
     /* `o_proj`'s site, in front of the reduction: an out projection is column-parallel, so this
      * rank's delta is a partial like its base term and the block's own all-reduce carries it. That
      * is why the looped core adds no collective anywhere (build §4). */
-    issue_site(c, lo_o, o, pass, T, w.h.x);
+    issue_site(c, lo_o, o, w.attn, pass, T, w.h.x);
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));

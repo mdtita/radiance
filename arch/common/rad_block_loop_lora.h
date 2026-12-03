@@ -446,7 +446,7 @@ inline void issue_loop_lora(RadCtx* c, const LoopLora* p, int rows, int64_t row0
         return;
     }
     RadOperand yy = y;
-    yy.cols = p->n_len;               /* this entry's run of columns, whatever `y` was sliced to */
+    if (yy.cols > 0) yy.cols = p->n_len; /* keep yy.cols == 0 for 3D full-width buffers (e.g. attn_qg) */
     /* `b` and `scale` are never padded and never pitched: one [N][rank] block and one [N] row, at
      * an element offset, dense at the op's N and rank. */
     RadOperand bop = RAD_B(p->b);
