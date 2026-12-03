@@ -1433,9 +1433,11 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int acq = acquire_scope(s, idx, (fence & kFenceAcquireSystem) != 0, &asked);
     const int rel = (fence & kFenceReleaseSystem) ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. */
-    const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !(s->peer_inflight && card_shared(s)));
+     * the bit, since its completion must cover everything before it. `asked` keeps it too: the
+     * record at :1423 names the pre-increment `chain_issued`, and this kernel's own blocks are
+     * counted at :1447, so only a kernel the ring or the host did not ask for may run unacquired. */
+    const bool keep = !(chain && s->prev_chained && !asked && !s->plain_inflight &&
+                        !p->completion_signal.handle && !(s->peer_inflight && card_shared(s)));
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
