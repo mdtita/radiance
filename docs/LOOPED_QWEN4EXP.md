@@ -104,7 +104,7 @@ curl -sf http://127.0.0.1:8000/metrics | grep loop_adapter
 | Adapter loader | `core/loop/loop_adapter.h`, `core/loop/loop_adapter.cpp` | Parses `ckpt_final.json` and `ckpt_final.safetensors`, packs core/coda LoRA pools, entry/mixer factors, and `workspace_gate_scale`/`anchor` weights, computes salted prefix digest, and skips `dflash_bridges` with a warning on MTP-drafting models. |
 | Per-pass KV & GDN state | `core/mem/kv.h`, `core/mem/kv.cpp`, `core/engine_bringup.cpp` | Allocates `passes * (spec ? 2 : 1)` GDN/conv `state_copies`, `kv_attn_p1..p(T-1)` paged attention groups, multi-pass `checkpoint_copy`, and salted prefix-cache chains; supports `num-speculative-tokens > 0` for `loop-passes <= 4`. |
 | Looped core execution | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`, `arch/common/rad_block_loop_lora.h`, `arch/common/rad_block_attn_gated_q.h`, `arch/common/rad_block_gdn_q.h`, `arch/common/rad_block_moe_q.h` | Runs layers `16..32` for `T` passes (pass 0 on base weights, passes `1..T-1` with workspace entry/mixer + per-pass LoRA deltas) followed by `8` coda layers (`32..40`), grouping same-input `lora_shrink` projections (`210 -> 156` declared sites/step), with TP2 sharding across uneven `shared_expert` splits and `w.attn` activation routing for `o_proj`. |
-| GPU & CPU kernels | `libr4d/r4d_rows.cpp`, `libr4d/r4d_hip.hip`, `libr4d/r4d_lora_bf16.hip`, `libref/ref_rows.cpp`, `core/build/rad_bufplan.cpp` | Adds `row_rms_bf16` (`r4d_selftest --case row_rms_bf16`), skips the `lora_shrink` slot scan when `S == 1`, and exempts `RAD_BUF_DERIVED` in `plan_level` so `projection_on` emits zero activation-arena level warnings. |
+| GPU & CPU kernels | `libr4d/r4d_rows.cpp`, `libr4d/r4d_hip.hip`, `libr4d/r4d_lora_bf16.hip`, `libref/ref_rows.cpp`, `core/build/rad_bufplan.cpp`, `core/device/aql.cpp` | Adds `row_rms_bf16`, skips the `lora_shrink` slot scan and uses single-workgroup `ks=1` when `S == 1`, exempts `RAD_BUF_DERIVED` in `plan_level`, and loads `RadChainRec` once per chained kernel (`rad_chain_load`). |
 | Server, metrics & UI | `core/server/iface.h`, `core/server/adapters.h`, `core/server/admin.cpp`, `core/server/metrics.cpp`, `core/diag/diagnose.cpp`, `dashboard/`, `core/server/dashboard_page.h` | Exposes `loop_adapter` on `/stats` and `/server_info`, `radiance:loop_adapter_*` gauges on `/metrics`, `loop-*` fields in `radiance diagnose`, and a `T=` header chip + Details `MiB` readout. |
 
 ---
@@ -119,7 +119,7 @@ All benchmarks were run with `evalplus` (`HumanEval+`, `n=164`), `math-ai/aime25
 |---|---:|---:|---:|---:|---:|---:|
 | `baseline_stock` (`iqr-v4`) | 5 | `0.921` (`151/164`) | `0.890` (`89.0%`) | `137,232` / `113,007` | `25/30` (`83.33%`) | `368,147` (`12,271.6`) |
 | `looped_T1` (`iqr-v4`) | 5 | `0.951` (`95.1%`, +3.0 pp) | `0.915` (`91.5%`, +2.5 pp) | `120,381` (-12.3%) / `93,902` (-16.9%) | — | — |
-| `looped_T2_spec` (`iqr-v4`) | 5 | **`0.970` (`159/164`, +4.9 pp)** | **`0.939` (`93.9%`, +4.9 pp)** | **`94,558` (-31.1%) / `63,705` (-43.6%)** | **`27/30` (`90.00%`, +6.67 pp)** | **`342,979` (`11,432.6`, -6.8%)** |
+| `looped_T2_spec` (`iqr-v4`) | 5 | **`0.970` (`159/164`, +4.9 pp)** | **`0.939` (`93.9%`, +4.9 pp)** | **`91,127` (-33.6%) / `59,695` (-47.2%)** | **`27/30` (`90.00%`, +6.67 pp)** | **`342,979` (`11,432.6`, -6.8%)** |
 | `looped_T3_spec` (`iqr-v4`) | 5 | `0.970` (`159/164`, +4.9 pp) | `0.933` (`93.3%`, +4.3 pp) | `105,031` (-23.5%) / `75,022` (-33.6%) | — | — |
 | *Published `Qwen3.8-Flash-Next` BF16 (external ref, not run locally)* | — | *`96%–98%` (`158–161/164` HumanEval)* | — | — | *`~91.92%`* | — |
 
@@ -136,10 +136,10 @@ On `qwen3.8-next-flash-iqr-v4.rad`, `looped_T2_spec` closes ~`78%` of the `-8.59
 
 | Metric | `baseline_stock` | `patched_off` | `looped_T1` (spec=5) | `looped_T2` (spec=0) | **`looped_T2_spec` (spec=5)** | `looped_T3_spec` (spec=5) |
 |---|---:|---:|---:|---:|---:|---:|
-| `cold_32k` prefill (`tok/s`) | `7,378.9` | `5,820.7` | `7,031.2` | `4,671.5` | `4,601.5` | `3,219.9` |
-| `single_decode_1k` (`tok/s`) | `220.36` | `219.80` | `187.51` | `60.86` | **`123.44`** | `76.76` |
-| `batch3_decode` aggregate (`tok/s`) | `477.76` | `432.92` | `372.45` | `142.68` | **`254.43`** | `154.73` |
-| `step_ms_decode_best` (`ms`) | `11.20` | `11.84` | `13.37` | `16.10` | `21.06` | `29.14` |
+| `cold_32k` prefill (`tok/s`) | `7,378.9` | `5,820.7` | `7,031.2` | `4,671.5` | `4,694.3` | `3,219.9` |
+| `single_decode_1k` (`tok/s`) | `220.36` | `219.80` | `187.51` | `60.86` | **`126.08`** | `76.76` |
+| `batch3_decode` aggregate (`tok/s`) | `477.76` | `432.92` | `372.45` | `142.68` | **`314.11`** | `154.73` |
+| `step_ms_decode_best` (`ms`) | `11.20` | `11.84` | `13.37` | `16.10` | `21.32` | `29.14` |
 | `draft_accept` | `0.676` | `0.591` | `0.569` | `0.0` | `0.580` (`0.665–0.699` full eval) | `0.609` (`0.689` HE+) |
 | KV cache / card (`GiB`) | `4.63` | `4.63` | `4.63` | `5.43` | `6.10` | `7.56` |
 | `experts-from-host` / rank (`GiB`) | `6.78` | `6.78` | `6.80` | `7.41` | `8.88` | `10.78` |
