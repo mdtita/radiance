@@ -2208,7 +2208,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_UNSUPPORTED;
         }
         auto work = [&](const char* name, uint32_t dt, std::initializer_list<int64_t> dims) {
-            rad_buf h = decl_b(b, name, dt, dims, RAD_BUF_PERSIST);
+            /* RAD_BUF_TRANSIENT, the same lifetime the trunk's own wide stream has at
+             * `h_wide`: every one of these is written and read inside one step, and liveness
+             * sees that because each read is a recorded operand of an op in this step. They were
+             * RAD_BUF_PERSIST, which kept about 600 MiB a card out of the KV pool at
+             * `max-num-batched-tokens` 4096 -- the loop's scratch is wide because the stream is
+             * HC = 4 x hidden, so the cost of getting this wrong is a fifth of the token cache
+             * and the expert tier's share of what is left. The only thing that made persistence
+             * look necessary is that these buffers are touched once a pass rather than once a
+             * step; that is a liveness question the planner answers from the operand lists, and
+             * the step lint in `arch_test` re-reads every one of those operands and fails on a
+             * use it cannot see declared. Nothing outside a step reads any of them: the factors
+             * the checkpoint
+             * sends are the `loop.` namespace, and those stay persistent because the upload
+             * fills them once. */
+            rad_buf h = decl_b(b, name, dt, dims, RAD_BUF_TRANSIENT);
             if (h) rad_buf_concurrent(b, h);
             return h;
         };
