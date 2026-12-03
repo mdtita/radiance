@@ -268,8 +268,16 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
         std::vector<unsigned> got(words);
         for (int fenced = 0; fenced < 2; ++fenced) {
             /* Without the flush four runs in five of this many found unacquired launches that
-             * had read the old slot on an R9700, a few or tens of them at a time. */
-            const unsigned n = fenced ? 1500 : 6000;
+             * had read the old slot on an R9700, a few or tens of them at a time. The lap above
+             * is one full turn of the 4096-slot ring (aql.cpp, kQueuePackets), so it cannot
+             * shrink and still lap it, and the record is this card's host data path's, so it
+             * cannot be asked of card 0 for all of them. What is divisible is this count: it is
+             * the sample the finding is drawn from, so a box with several cards spends the same
+             * 6000 and 1500 across them instead of once per card, and the launches it costs stay
+             * the single-card number. */
+            const int cards = rad_dev_count() > 0 ? rad_dev_count() : 1;
+            unsigned n = (unsigned)((fenced ? 1500 : 6000) / cards);
+            if (n == 0) n = 1;
             Stream st;
             rad_dev_chain_infer(0);
             CHECK_OK(rad::aql::chain_asks(st.s, src, dst, (uint64_t)bytes, seen, lap));
