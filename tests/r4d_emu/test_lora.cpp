@@ -315,6 +315,8 @@ static void test_shapes(const Rows& R) {
         { 5,   17408, 16, 256,   2, RAD_BF16,   RAD_F32,  true  },   /* the deepest K */
         { 7,   5120, 48,  1024,  4, RAD_F8E4M3, RAD_BF16, true  },   /* fp8, group 128 */
         { 33,  5120, 64,  640,   1, RAD_F8E4M3, RAD_F16,  false },   /* S = 1 */
+        { 9,   2560, 48,  2560,  1, RAD_BF16,   RAD_BF16, true  },   /* S = 1, bf16: ks = 1,
+                                                                      * the looped decode shape */
         { 3,   2048, 192, 384,   4, RAD_BF16,   RAD_BF16, true  },   /* 3 modules x 64 */
         { 300, 2048, 48,  256,   2, RAD_BF16,   RAD_BF16, true  },   /* prefill-ish */
         { 131, 1000, 64,  1000,  3, RAD_I8,     RAD_F32,  false },   /* partial group, odd */

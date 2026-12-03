@@ -35344,6 +35344,11 @@ static void lora_case(const Plugin& pl) {
         lora_pair_case(pl, s, e, lora_make(37, 17408, 2560, 16, false, RAD_BF16, 0x1007u));
         lora_pair_case(pl, s, e, lora_make(3, 2048, 384, 192, false, RAD_F16, 0x1008u));
         lora_pair_case(pl, s, e, lora_make(130, 1000, 64, 16, false, RAD_BF16, 0x1009u));
+        {   /* S == 1, the shape the loop adapter declares: ks == 1, no part[] or counter. */
+            LoraProb P = lora_make(9, 2560, 2560, 48, false, RAD_BF16, 0x100au);
+            P.S = 1; P.slot = lora_slots(P.M, 1, 0x100au);
+            lora_pair_case(pl, s, e, P);
+        }
         lora_invariance_case(pl, s, e, 2048, 2560, 48, false, RAD_BF16);
         lora_invariance_case(pl, s, e, 6144, 2048, 16, false, RAD_F32);
         lora_base_case(pl, s, e);
@@ -35355,6 +35360,11 @@ static void lora_case(const Plugin& pl) {
         lora_pair_case(pl, s, e, lora_make(2048, 5120, 17408, 64, true, RAD_BF16, 0x2003u));
         lora_pair_case(pl, s, e, lora_make(2048, 6144, 2048, 16, true, RAD_F16, 0x2004u));
         lora_pair_case(pl, s, e, lora_make(17, 1000, 300, 48, true, RAD_F32, 0x2005u));
+        {   /* S == 1 with i8 codes: the looped rotated trunk's shrink, ks == 1. */
+            LoraProb P = lora_make(9, 2560, 2560, 48, true, RAD_BF16, 0x2006u);
+            P.S = 1; P.slot = lora_slots(P.M, 1, 0x2006u);
+            lora_pair_case(pl, s, e, P);
+        }
         lora_invariance_case(pl, s, e, 5120, 1024, 64, true, RAD_BF16);
     }
 }
