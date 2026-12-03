@@ -59,6 +59,18 @@ export interface RunningRequest {
 export interface DraftPosition { reached: number; rate: number }
 export interface ExpertTier { name: string; units: number; bytes: number }
 export interface Experts { n_units: number; tiered?: boolean; tiers: ExpertTier[]; layer_units?: number[]; layer_resident?: number[] }
+/* The looped core's adapter (--loop-adapter): what the engine reports on /stats when it loaded
+ * one, and nothing else. `available` is false with no adapter, and every other field is absent. */
+export interface LoopAdapter {
+  available: boolean
+  passes?: number; max_passes?: number; t_max?: number
+  core_start?: number; core_end?: number; core_len?: number
+  coda_layers?: number; core_gdn_steps?: number; core_qsa_steps?: number
+  entry_rank?: number; mixer_rank?: number; lora_rank?: number
+  digest?: string; vram_bytes?: number
+  extra_kv_groups?: number; dflash_bridges_skipped?: number
+}
+
 export interface Stats {
   model: string; uptime_s: number
   in_flight: number; max_num_seqs?: number
@@ -77,6 +89,7 @@ export interface Stats {
   requests?: RunningRequest[]
   experts?: Experts
   loras?: LoRAStat[]
+  loop_adapter?: LoopAdapter
   // The vision encoder: images and patches encoded and the time spent on them (counters since the
   // model loaded), and the images waiting for it now.
   encode_items?: number; encode_patches?: number; encode_ns?: number; encode_pending?: number

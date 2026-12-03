@@ -346,6 +346,20 @@ std::string Metrics::render() const {
               L, c_linear_cached_.get());
     if (!cache_labels_.empty())
         w.gauge("vllm:cache_config_info", "The KV cache's settings, as labels.", cache_labels_, 1.0);
+    /* The looped core's adapter (--loop-adapter), as a family only an adapter-loaded deployment
+     * exposes: passes 0 is the absence, and the whole block stays unissued so a scrape of a
+     * stock server sees exactly the names it saw before. */
+    if (g_loop_passes_.get() > 0) {
+        w.gauge("radiance:loop_adapter_passes",
+                "The depth the looped core serves (--loop-passes); 0 when no adapter is loaded.",
+                L, g_loop_passes_.get());
+        w.gauge("radiance:loop_adapter_vram_bytes",
+                "The packed factor table the adapter uploaded, one rank.", L,
+                g_loop_vram_bytes_.get());
+        w.gauge("radiance:loop_adapter_bridges_skipped",
+                "The checkpoint's dflash bridge tensors the loader left out on purpose.", L,
+                g_loop_bridges_.get());
+    }
 
     /* ---------------- vLLM-compatible: counters ---------------- */
     w.counter("vllm:prompt_tokens_total",

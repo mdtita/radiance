@@ -27,6 +27,12 @@ namespace server {
 Server::Server(const Deps& d, const ServerOptions& o)
     : deps_(d), opt_(o),
       metrics_(o.model_id, o.max_ctx > 0 ? o.max_ctx : 32768) {
+    /* The looped core's gauges, from the same one-shot view /stats reads: a deployment with no
+     * adapter reports 0 passes, which is what keeps the whole family out of /metrics. */
+    metrics_.set_loop_adapter(deps_.loop_adapter.passes ? deps_.loop_adapter.passes() : 0,
+                              deps_.loop_adapter.vram_bytes ? deps_.loop_adapter.vram_bytes() : 0,
+                              deps_.loop_adapter.bridges_skipped
+                                  ? deps_.loop_adapter.bridges_skipped() : 0);
     if (!opt_.kv_cache_dtype.empty())
         metrics_.set_cache_config(opt_.kv_cache_dtype, opt_.kv_block_size, opt_.prefix_cache,
                                   opt_.prefix_cache_mib);

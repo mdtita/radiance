@@ -185,6 +185,30 @@ std::string Engine::diagnostics_json() const {
         derived.push_back({ "max-in-flight", std::to_string(max_in_flight()),
                             fmt("live concurrency cap (ceiling --max-num-seqs %lld)",
                                 (long long)cfg_.max_seqs) });
+    /* The looped core, as derived rows: what a perf report needs to call a run self-describing,
+     * and nothing at all when the deployment runs no adapter. */
+    if (loop_adapter_.tensor_count() > 0) {
+        const RadLoopAdapter& v = loop_adapter_view_;
+        char hex[19];
+        snprintf(hex, sizeof hex, "%016llx", (unsigned long long) v.digest);
+        derived.push_back({ "loop-passes", std::to_string(v.num_passes),
+                            fmt("the depth served (the sidecar's cap is %d, t_max %d)",
+                                (int)v.max_passes, (int)v.t_max) });
+        derived.push_back({ "loop-core",
+                            fmt("%d..%d (%d steps)", (int)v.core_start, (int)v.core_end,
+                                (int)v.core_len),
+                            fmt("%d recurrent and %d sparse-attention steps",
+                                (int)v.n_core_gdn_steps, (int)v.n_core_qsa_steps) });
+        derived.push_back({ "loop-coda-layers", std::to_string((int)v.coda_lora_layers),
+                            fmt("%d layers past the core carry the coda LoRAs",
+                                (int)v.n_coda_layers) });
+        derived.push_back({ "loop-digest", hex, "the adapter's identity, which also salts the prefix cache" });
+        derived.push_back({ "loop-factor-bytes", std::to_string((long long) loop_factor_bytes_),
+                            "the packed factor table on each rank" });
+        derived.push_back({ "loop-skipped-bridges",
+                            std::to_string((int) loop_adapter_.skipped().size()),
+                            "dflash bridge tensors the loader left out on purpose" });
+    }
     diag::Facts f;
     {
         std::lock_guard<std::mutex> lk(diag_mu_);

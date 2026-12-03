@@ -251,6 +251,21 @@ public:
     /* {available, default, mode, first, last, n_embd, n_layers, scale, file} for /stats, the
      * admin route and the dashboard. */
     std::string cvec_json() const;
+    /* The looped core's adapter (--loop-adapter), for /stats, /server_info and /metrics, in the
+     * same shape as `control_vector` above: `available` is what a UI tests before offering the
+     * loop, and with the flag unset the object is { "available": false } and every other key --
+     * `passes`, `core_start`, `core_end`, `core_len`, `coda_layers`, `entry_rank`, `mixer_rank`,
+     * `lora_rank`, `digest`, `vram_bytes`, `extra_kv_groups`, `dflash_bridges_skipped` -- is
+     * absent. */
+    std::string loop_adapter_json() const;
+    /* The same facts as plain values, for surfaces that should not parse JSON to read one number:
+     * `loaded` is the flag, and every other value is 0 when nothing is loaded. */
+    bool        loop_adapter_loaded() const { return loop_adapter_.tensor_count() > 0; }
+    int         loop_adapter_passes() const { return loop_adapter_view_.num_passes; }
+    uint64_t    loop_adapter_vram_bytes() const { return loop_factor_bytes_; }
+    int         loop_adapter_skipped_bridges() const {
+        return (int) loop_adapter_.skipped().size();
+    }
     /* The value the block cache is keyed by for a step with this mode: the vector's identity when
      * on, 0 when off. Zero with no vector loaded, so a deployment without the feature hashes
      * exactly as before. */
@@ -1062,6 +1077,9 @@ private:
      * read, nothing is allocated, and RadBuildCtx::loop_adapter stays null. */
     rad::loop::Adapter               loop_adapter_;
     RadLoopAdapter                   loop_adapter_view_{};
+    /* Bytes of packed factor table the upload put on each rank (the `total` the
+     * upload's own log line names): the loop's VRAM cost, 0 with no adapter. */
+    uint64_t                       loop_factor_bytes_ = 0;
     /* What the prefix cache chains its block keys with while an adapter is loaded: the adapter's
      * digest and `--loop-passes` mixed together, 0 with none. Derived at declare next to the load,
      * from these two members, because either one alone would let a chain cross:

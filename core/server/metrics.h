@@ -102,6 +102,14 @@ public:
     void observe_http(int status);
 
     void set_queue_depth(int64_t d) { queue_depth_.set((double)d); }
+    /* The looped core's adapter (--loop-adapter), once at startup: `passes` 0 means no adapter,
+     * and then render() leaves the whole family out -- a deployment without the feature scrapes
+     * the same metric names it always did. */
+    void set_loop_adapter(int64_t passes, int64_t vram_bytes, int64_t skipped_bridges) {
+        g_loop_passes_.set((double)passes);
+        g_loop_vram_bytes_.set((double)vram_bytes);
+        g_loop_bridges_.set((double)skipped_bridges);
+    }
     /* The cache settings vllm:cache_config_info carries as labels; set once, before serving. */
     void set_cache_config(const std::string& dtype, int64_t block_size, bool prefix_caching,
                           int64_t prefix_cache_mib);
@@ -120,6 +128,7 @@ private:
 
     Gauge   g_running_, g_waiting_, g_kv_util_, g_prefix_hit_;
     Gauge   g_kv_max_tokens_, g_kv_max_bytes_, g_kv_resident_blocks_;
+    Gauge   g_loop_passes_, g_loop_vram_bytes_, g_loop_bridges_;
     /* KV streaming: blocks and bytes copied into the rings, cumulative. */
     Counter c_kv_stream_misses_, c_kv_stream_bytes_;
     Gauge   g_prefill_tps_, g_decode_tps_, g_draft_accept_, g_preempted_;

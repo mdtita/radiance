@@ -54,6 +54,14 @@ export function Details({ model, stats }: { model: string; stats: Stats | null }
   ]
   if (g.drafter?.name) facts.push(["Drafter", g.drafter.name], ["Draft depth", String(g.drafter.depth ?? "–")])
   if (adapter) facts.push(["LoRA adapter", adapter], ["Runs on", splitModel(model).base], ["Served under it", fNum(lora?.requests)])
+  // The looped core's badge, in the model/adapter facts the page already renders: only when the
+  // engine loaded one, reusing the same fact rows, so a deployment without it changes nothing.
+  if (stats?.loop_adapter?.available) {
+    const w = stats.loop_adapter
+    facts.push(["Looped core", `T=${w.passes ?? "?"} · layers ${w.core_start ?? "?"}..${w.core_end ?? "?"}`],
+               ["Looped KV sets", String(w.extra_kv_groups ?? 0)],
+               ["Loop factors", fNum(w.vram_bytes)])
+  }
   if (e.tp_wire && (m.world ?? 1) > 1) facts.push(["Link between accelerators", String(e.tp_wire)])
   const mem: Part[] = ([["Weights", c.weight_bytes, 1], ["Activations", c.arena_bytes, 3], ["Host arena", c.host_arena_bytes, 5], ["Scratch", c.scratch_bytes, 6], ["KV cache", stats?.kv_bytes_total, 4]] as [string, number | undefined, number][])
     .filter(([, v]) => (v ?? 0) > 0).map(([label, v, i]) => ({ key: label, label, value: v!, color: `var(--series-${i})`, text: fBytes(v) }))

@@ -462,6 +462,8 @@ int Engine::loop_upload() {
             RAD_ERR("rank %zu: loop adapter: the copies did not land", ri);
         }
         if (rc != RAD_OK) return rc;
+        loop_factor_bytes_ = total;
+        if (rc != RAD_OK) return rc;
         RAD_INFO("rank %zu: the looped adapter's table is on the card -- %zu buffers from %zu packed "
                  "factors, %s, adapter digest %016llx", ri, buffers, packed.size(),
                  humanb(total).c_str(), (unsigned long long) loop_adapter_.digest());
