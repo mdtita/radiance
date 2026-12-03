@@ -37,11 +37,16 @@ ctest --test-dir build -R '^mem_test_card$' --output-on-failure
 
 ### Model & Adapter Setup
 
+Both the base `.rad` container and the looped adapter are fetched directly from Hugging Face (using Radiance's built-in `scripts/hfget.sh`, or `huggingface-cli` / `hf`):
+
 ```sh
-# 1. Base model (.rad IQR-V4 container)
-#    Download StillDeadcode/qwen3.8-next-flash-iqr-v4 -> /path/to/qwen3.8-next-flash-iqr-v4.rad
-# 2. Looped adapter (alesha-pro/Looped-Qwen3.8-Flash-Next)
-#    Place ckpt_final.json and ckpt_final.safetensors in /path/to/looped-ref/
+# 1. Base model (.rad IQR-V4 container, StillDeadcode/qwen3.8-next-flash-iqr-v4)
+./scripts/hfget.sh StillDeadcode/qwen3.8-next-flash-iqr-v4 /path/to/models/qwen3.8-next-flash-iqr-v4
+
+# 2. Looped adapter (alesha-pro/Looped-Qwen3.8-Flash-Next: ckpt_final.json + ckpt_final.safetensors, ~268 MiB)
+./scripts/hfget.sh alesha-pro/Looped-Qwen3.8-Flash-Next /path/to/looped-ref
+# Or with Hugging Face CLI:
+# hf download alesha-pro/Looped-Qwen3.8-Flash-Next ckpt_final.json ckpt_final.safetensors --local-dir /path/to/looped-ref
 ```
 
 ---
