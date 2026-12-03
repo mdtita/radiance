@@ -1682,6 +1682,10 @@ TEST(kvstream_fill_clears_garbage_maps_and_ctl_after_elastic_reback) {
     /* On park -> restore, the elastic KV pool is discarded and re-backed with uninitialised pages.
      * kvstream_fill() must restore every residency/slot entry to -1 and every slot_state and ctl
      * word (including overflow latch and cumulative counters) to 0. */
+    if (!device_is_host()) {
+        SKIP("the stream maps are poisoned and read through host pointers (%s here)",
+             device_backend_name());
+    }
     Fixture f;
     f.cfg.checkpoint_slots = 0;
     f.cfg.max_ctx = 65536;
