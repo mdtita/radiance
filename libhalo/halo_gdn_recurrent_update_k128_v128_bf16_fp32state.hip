@@ -167,6 +167,13 @@ __device__ __forceinline__ float ru_act(float z, int kind) {
 // RU_TMAX bounds the candidate block STG can stage (LDS for four partials and two scales per
 // token). The launcher checks the caller's width against it.
 #define RU_TMAX 16
+/* Pinned for the host. `qwen4exp_fp8.cpp`'s looped declare refuses `--loop-passes` above four
+ * with a speculative window, and that bound is `st_head / RU_FSTR / 6` at K = V = 128 -- this
+ * stride, and this ceiling for the staged instantiation. Retune either constant and this
+ * assert is the failure, so the refusal moves with it instead of drifting. */
+static_assert(RU_FSTR == 648 && RU_TMAX == 16,
+              "arch/qwen4exp_fp8/qwen4exp_fp8.cpp's looped --loop-passes ceiling is derived from "
+              "RU_FSTR and RU_TMAX; update that check with these");
 
 // RU_ANC_DUP=0 drops the two neighbouring-page copies of the replay factors (and, without the
 // marker, of the anchor). Incorrect without RU_ANC_MARK (a moved page index reads an unwritten

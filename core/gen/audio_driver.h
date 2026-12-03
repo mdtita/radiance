@@ -60,8 +60,12 @@ public:
     /* The longest sequence a branch holds: the whole prompt and every frame. The KV group is
      * sized from it. */
     static int64_t max_seq_rows(const RadAudioGenDecl& d) { return d.max_prompt + d.max_frames + 1; }
-    /* State slots a state_index row holds at most: the state, and the scratch a kernel serving
-     * speculation asks for (RadKVGroupBatch::state_index_pitch), which a generator never runs. */
+    /* Columns a state_index row is allowed to hold here. The row is laid out per pass of a looped
+     * core (KVManager::state_index_row): one column a pass for a core that does not speculate --
+     * which is every generator, since a generator has no drafter and commits the one row it runs --
+     * and six a pass for one that does. Eight is therefore exactly what the flag's cap of
+     * `--loop-passes 8` can ask a generator for, and the width that refuses here is a generator
+     * being pointed at a speculating deployment, which it cannot serve at any depth. */
     static constexpr int64_t kMaxStateWidth = 8;
 
     /* ---------------------------------------------------------- HTTP threads */

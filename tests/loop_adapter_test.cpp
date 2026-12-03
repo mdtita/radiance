@@ -490,8 +490,11 @@ Fixture fold_fixture() {
     /* Both workspace gates get the same three terms -- base 0.25, +0.5 per pass slot, +1.0 per
      * remaining-pass slot -- so at four passes the two families are handed the identical numbers
      * 2.25, 1.75 and 1.25 and only the fold's one `tanh` can tell them apart: `loop.entry_scale`
-     * holds those sums, `loop.ws_gs` holds 1.5 times their tangents and `loop.wa_1mgs` 1.25 times
-     * their complements. None of 2.25, 1.75 and 1.25 is a representable tanh output, so a stray tanh
+     * holds those sums, `loop.ws_gs` holds 0.5 times their tangents -- the state stream's own norm
+     * weight, applied raw -- and `loop.wa_1mgs` their bare complements, because the anchor term of
+     * the reference's blend is `(1 - gs_eff) * af` and carries no norm gain at all
+     * (core/loop/loop_adapter.cpp, "the entry's blend"). None of 2.25, 1.75 and 1.25 is a
+     * representable tanh output, so a stray tanh
      * on the mix side cannot hide as a rounding. */
     poke(fx, "workspace_entry.g_mix_base", 0.25f);
     poke_ramp(fx, "workspace_entry.g_mix_pass", 0.5f, 0.0f);
@@ -499,10 +502,18 @@ Fixture fold_fixture() {
     poke(fx, "workspace_entry.g_state_base", 0.25f);
     poke_ramp(fx, "workspace_entry.g_state_pass", 0.5f, 0.0f);
     poke_ramp(fx, "workspace_entry.g_state_rem", 1.0f, 0.0f);
+    /* The three norm weights, poked to values that separate the two readings by a wide margin. The
+     * published checkpoint holds 0.992091 (`norm_s`), 0.989934 (`norm_a`) and 0.991751 (mixer `norm`)
+     * with a standard deviation of about 0.008 -- raw gains, initialised at 1.0 and tuned slightly
+     * down, NOT the zero-centred gamma that `wadd` exists for -- so the fold applies them raw. 0.5 and
+     * 0.25 are neither: a `1 +` would read 1.5 and 1.25, three times and five times the value, which
+     * is why these cases stay sharp if someone is tempted to put it back. The tensors whose means ARE
+     * zero (`g_state_base` -0.000292, `g_mix_base` +0.000011, `delta_kappa` +0.001702, `gamma`
+     * +0.000002) keep the fold's `1 +` where the reference writes one, and `dk1` below pins it. */
     poke(fx, "workspace_entry.norm_s.weight", 0.5f);
     poke(fx, "workspace_entry.norm_a.weight", 0.25f);
-    /* entry_a's two halves take the two gains: column 0 is stream `s` (x1.5), column kHc the start of
-     * stream `a` (x1.25), and the last element of the tensor is row 127's last `a` column. */
+    /* entry_a's two halves take the two gains raw: column 0 is stream `s` (x0.5), column kHc the
+     * start of stream `a` (x0.25), and the last element of the tensor is row 127's last `a` column. */
     poke(fx, "workspace_entry.entry_a", 0.0f,
          {{0, 1.0f}, {1, 3.0f}, {(size_t) kHc, 2.0f}, {(size_t) (2 * kHc), -1.0f},
           {(size_t) (128 * 2 * kHc - 1), 0.5f}});
@@ -513,7 +524,8 @@ Fixture fold_fixture() {
     /* Core step 0's mixer. `delta_kappa` 1.0 with the same two ramps as the gates, so slot (1,1) sums
      * to 2.5 and `dk1` has to come out 3.5 -- the extra 1 is the fold's, and it is the whole
      * difference between the two readings at every slot. `gamma` runs the ramps from 0.5 with nothing
-     * added, the mixer's norm of 0.5 gains `mix_a`'s columns by 1.5, and `mix_b` takes neither. */
+     * added, the mixer's norm of 0.5 gains `mix_a`'s columns by 0.5 -- raw, as the reference's
+     * `GroupedStandardRMSNorm` applies it -- and `mix_b` takes neither. */
     poke(fx, "core_steps.0.mixer.delta_kappa", 1.0f);
     poke_ramp(fx, "core_steps.0.mixer.dkappa_pass", 0.5f, 0.0f);
     poke_ramp(fx, "core_steps.0.mixer.dkappa_rem", 1.0f, 0.0f);
@@ -1498,8 +1510,13 @@ TEST(pack_reads_pass_conditioning_slots_from_both_ends) {
 TEST(pack_applies_the_one_tanh_to_the_state_gate_only) {
     /* Same three terms in both families, so the only thing that can separate them is the tanh. The
      * mix gate is the sum as it stands -- 2.25 could not be the output of a tanh -- and the state gate
-     * is tanh(2.25) = 0.9780261, scaled by (1 + 0.5) for the state stream and (1 - it) by (1 + 0.25)
-     * for the alternative, which is the blend the entry writes. */
+     * is tanh(2.25) = 0.9780261, scaled by the state stream's own norm weight of 0.5 and entering the
+     * blend's second term, while the first term is its bare complement 1 - tanh(2.25). The complement
+     * carries no norm weight at all: `na` never appears in the reference's blend -- `af` is the raw
+     * anchor and `norm_a` is read only as the second half of `cat`
+     * (build/looped-ref/strata/vllm_looped_qwen38/vllm_looped_qwen38/layers.py:156-161, and the CUDA
+     * engine's `R_out[idx] = a + gs_eff[j]*(s_hat - a) + gm_eff[j]*delta` at
+     * build/looped-ref/strata/engine/src/kernels/cuda/loop_adapter.cu:474-479). */
     const std::vector<Factor>& f = fold_at(4);
     NEED_FACTOR(f, "loop.ws_gs");
     NEED_FACTOR(f, "loop.wa_1mgs");
@@ -1516,18 +1533,23 @@ TEST(pack_applies_the_one_tanh_to_the_state_gate_only) {
     /* Each blend factor is the product rounded once, last, to BF16. The decimal in each comment is
      * the exact F32 product; what the card gets is the nearest BF16 to it, and both are pinned so a
      * second rounding -- or none -- is visible rather than merely a different last digit. */
-    CHECK_EQ(bf16_at(*ws, 0), (uint16_t) 0x3fbc);   /* tanh(2.25) * 1.5 = 1.46703917 */
-    CHECK_EQ(bf16_as_f32(*ws, 0), 1.46875f);
-    CHECK_EQ(bf16_at(*wm, 0), (uint16_t) 0x3ce1);   /* (1 - tanh(2.25)) * 1.25 = 0.027467357 */
-    CHECK_EQ(bf16_as_f32(*wm, 0), 0.0274658203125f);
-    CHECK_EQ(bf16_at(*ws, (size_t) kHc), (uint16_t) 0x3fb5);   /* tanh(1.75) * 1.5 = 1.41206331 */
-    CHECK_EQ(bf16_at(*wm, (size_t) kHc), (uint16_t) 0x3d96);   /* 0.073280577 */
-    CHECK_EQ(bf16_at(*ws, 2 * (size_t) kHc), (uint16_t) 0x3fa3);  /* tanh(1.25) * 1.5 = 1.27242546 */
-    CHECK_EQ(bf16_at(*wm, 2 * (size_t) kHc), (uint16_t) 0x3e42);  /* 0.18964545 */
-    /* The blend the two are read as: 1.46875 + 0.02746582 is 1.49621582, where the exact products sum
-     * to 1.49450653. Both are far from 1.0 -- the two streams' norms are poked to 1.5 and 1.25 -- and
-     * far from either bare gate, so neither factor may be `gs_eff` on its own. */
-    CHECK_NEAR(bf16_as_f32(*ws, 0) + bf16_as_f32(*wm, 0), 1.49621582f, 1e-6f);
+    CHECK_EQ(bf16_at(*ws, 0), (uint16_t) 0x3efa);   /* tanh(2.25) * 0.5 = 0.48901305 */
+    CHECK_EQ(bf16_as_f32(*ws, 0), 0.48828125f);
+    CHECK_EQ(bf16_at(*wm, 0), (uint16_t) 0x3cb4);   /* 1 - tanh(2.25) = 0.021973908, no norm weight */
+    CHECK_EQ(bf16_as_f32(*wm, 0), 0.02197265625f);
+    CHECK_EQ(bf16_at(*ws, (size_t) kHc), (uint16_t) 0x3ef1);   /* tanh(1.75) * 0.5 = 0.47068777 */
+    CHECK_EQ(bf16_at(*wm, (size_t) kHc), (uint16_t) 0x3d70);   /* 0.058624446 */
+    CHECK_EQ(bf16_at(*ws, 2 * (size_t) kHc), (uint16_t) 0x3ed9);  /* tanh(1.25) * 0.5 = 0.42414182 */
+    CHECK_EQ(bf16_at(*wm, 2 * (size_t) kHc), (uint16_t) 0x3e1b);  /* 0.15171638 */
+    /* The complement is not `norm_a`'s either: with `norm_a` poked to 0.25 the `(1 + norm_a)` reading
+     * would put 0.0274658203125 (0x3ce1) here instead of 0.02197265625, a quarter more, and the
+     * `(1 + norm_s)` one would put 1.46875 on the row above. Both wrong readings are pinned by these
+     * six literals. */
+    CHECK(bf16_at(*wm, 0) != (uint16_t) 0x3ce1);
+    /* The blend the two are read as, at channel 0 of slot 0: 0.48828125 + 0.02197265625 is
+     * 0.51025390625. Neither factor is a bare gate, and the pair is far from the 1.49621582 the two
+     * `(1 + w)` readings produced, so a re-added increment moves this line. */
+    CHECK_NEAR(bf16_as_f32(*ws, 0) + bf16_as_f32(*wm, 0), 0.51025390625f, 1e-6f);
 }
 
 TEST(pack_folds_the_mixer_gates_and_their_norm) {
@@ -1559,22 +1581,30 @@ TEST(pack_folds_the_mixer_gates_and_their_norm) {
     const size_t step1 = (size_t) 3 * (size_t) kHc;
     CHECK_EQ(bf16_at(*dk, step1), exact_bf16(1.0f));
     CHECK_EQ(f32_at(*gm, step1), 0.0f);
-    /* The mixer's own norm folds into the consuming factor: mix_a's columns gain (1 + 0.5), mix_b is
-     * the low-rank projection out of the mixer and takes nothing. */
+    /* The mixer's own norm folds into the consuming factor, raw: mix_a's columns gain 0.5 (the norm
+     * is a `GroupedStandardRMSNorm` weight, applied as `normed * self.weight` at
+     * layers.py:87, constructed as a plain weight at :174 and never restaged by the mixer's own
+     * stage_from_ckpt (:201-204) -- no `1 +`, because its published mean is 0.991751,
+     * not zero), and mix_b is the low-rank projection out of the mixer and takes nothing. */
     const Factor* ma = factor_of(f, "loop.mix_a");
     const Factor* mb = factor_of(f, "loop.mix_b");
     REQUIRE(ma != nullptr && mb != nullptr);
     CHECK_EQ(ma->dtype, RAD_BF16);
-    CHECK_EQ(bf16_at(*ma, 0), exact_bf16(3.0f));    /* 2.0 * 1.5 */
+    CHECK_EQ(bf16_at(*ma, 0), exact_bf16(1.0f));    /* 2.0 * 0.5, raw; (1 + 0.5) would be 3.0 */
     CHECK_EQ(bf16_at(*mb, 0), exact_bf16(2.0f));    /* 2.0, unchanged */
     const size_t mix_step1 = (size_t) kMixerRank * (size_t) kHc;
     CHECK_EQ(bf16_at(*ma, mix_step1), (uint16_t) 0);
 }
 
 TEST(pack_folds_the_grouped_norm_gains_into_the_entry_factors) {
-    /* entry_a is read against the two normalised streams concatenated, so (1 + norm_s) belongs on its
-     * first kHc columns and (1 + norm_a) on its second half -- a gain on the wrong half is a wrong
-     * entry at every token, and entry_b, which is read before the norm, takes neither. */
+    /* entry_a is read against the two normalised streams concatenated, so `norm_s` belongs on its
+     * first kHc columns and `norm_a` on its second -- a gain on the wrong half is a wrong entry at
+     * every token, and entry_b, which is read before the norm, takes neither. Both gains are applied
+     * RAW: `GroupedStandardRMSNorm.forward` ends at `normed.reshape(orig_shape) * self.weight`
+     * (build/looped-ref/strata/vllm_looped_qwen38/vllm_looped_qwen38/layers.py:83-87), and the CUDA
+     * engine's grouped norm is `yr = xr * inv * wr` on the uploaded weight
+     * (build/looped-ref/strata/engine/src/kernels/cuda/loop_adapter.cu:361-367). Their published means
+     * are 0.992091 and 0.989934, so they are not the zero-centred gamma `wadd` exists for. */
     const std::vector<Factor>& f = fold_at(4);
     NEED_FACTOR(f, "loop.entry_a");
     NEED_FACTOR(f, "loop.entry_b");
@@ -1583,11 +1613,15 @@ TEST(pack_folds_the_grouped_norm_gains_into_the_entry_factors) {
     REQUIRE_EQ(ea->dims.size(), (size_t) 2);
     CHECK_EQ(ea->dims[0], (int64_t) kMixerRank);
     CHECK_EQ(ea->dims[1], (int64_t) (2 * kHc));
-    CHECK_EQ(bf16_at(*ea, 0), exact_bf16(1.5f));                    /* 1.0 * (1 + 0.5) */
-    CHECK_EQ(bf16_at(*ea, 1), exact_bf16(4.5f));                    /* 3.0 * (1 + 0.5) */
-    CHECK_EQ(bf16_at(*ea, (size_t) kHc), exact_bf16(2.5f));         /* 2.0 * (1 + 0.25) */
-    CHECK_EQ(bf16_at(*ea, (size_t) (2 * kHc)), exact_bf16(-1.5f));  /* row 1, stream s */
-    CHECK_EQ(bf16_at(*ea, (size_t) (128 * 2 * kHc - 1)), exact_bf16(0.625f));
+    CHECK_EQ(bf16_at(*ea, 0), exact_bf16(0.5f));                     /* 1.0 * 0.5, raw */
+    CHECK_EQ(bf16_at(*ea, 1), exact_bf16(1.5f));                     /* 3.0 * 0.5 */
+    CHECK_EQ(bf16_at(*ea, (size_t) kHc), exact_bf16(0.5f));          /* 2.0 * 0.25, stream a */
+    CHECK_EQ(bf16_at(*ea, (size_t) (2 * kHc)), exact_bf16(-0.5f));   /* row 1, stream s */
+    CHECK_EQ(bf16_at(*ea, (size_t) (128 * 2 * kHc - 1)), exact_bf16(0.125f));  /* 0.5 * 0.25 */
+    /* The four readings this pins out. `1 + norm_s` would put 1.5 and 4.5 on the first two,
+     * `1 + norm_a` 2.5 at kHc; swapping the halves would put 0.25 at 0 and 1.0 at kHc. Every one of
+     * those is a different bit pattern, so the case is not satisfied by any of them. */
+    CHECK(bf16_at(*ea, 0) != exact_bf16(1.5f) && bf16_at(*ea, (size_t) kHc) != exact_bf16(2.5f));
     /* The two BF16 ties, both of which the fold has to round to nearest-even. 1 + 2^-8 is exactly
      * halfway between 1.0 and 1 + 2^-7 and takes the even mantissa 0x3f80; 1 + 3*2^-8 is halfway
      * between 1 + 2^-7 and 1 + 2^-6 and takes 0x3f82. Truncation, the usual wrong answer, would give
@@ -2095,6 +2129,744 @@ TEST(real_checkpoint_folds_to_the_published_families) {
     CHECK_EQ(bytes_of(out, "loop.gamma_scale"), (int64_t) (16 * 7 * kHc * 4));
     CHECK_EQ(bytes_of(out, "loop.ws_gs"), (int64_t) (7 * kHc * 2));
     CHECK_EQ(bytes_of(out, "loop.entry_scale"), (int64_t) (7 * kHc * 4));
+}
+
+/* ================================================================== parity with the reference
+ * Everything above asks whether the fold computes what THIS file says the fold means. Nothing here
+ * yet asked whether what the fold means is what the looped model computes. That is the question this
+ * section answers, and it can, because both references are on disk:
+ *
+ *   build/looped-ref/strata/vllm_looped_qwen38/vllm_looped_qwen38/layers.py        (torch, 701 lines)
+ *   build/looped-ref/strata/vllm_looped_qwen38/vllm_looped_qwen38/modeling_looped_qwen4_exp.py
+ *   build/looped-ref/strata/engine/src/kernels/cuda/loop_adapter.cu                (the CUDA engine)
+ *
+ * and the transcription in build/looped-ref/radiance_looped_design.md §2.2, lines 99-140, agrees with
+ * them at every line number it quotes. The entry, `HCPreFoldedWorkspaceEntry.forward`:
+ *
+ *   af = anchor.float(); sf = s_prev.float()                                 layers.py:153-154
+ *   ns = self.norm_s(sf); na = self.norm_a(af)                                     :156-157
+ *   s_hat = ns * rms_per_stream(af, self.hc_count, eps=1e-6)                       :158
+ *   cat = torch.cat([ns, na], dim=-1)                                              :159
+ *   delta = (cat @ self.entry_a_t) @ self.entry_b_t                                :160
+ *   out = af + self.gs_eff * (s_hat - af) + self.gm_eff * delta                    :161
+ *   return out.to(orig_dtype)                                                      :162
+ *
+ * and the CUDA engine's fused form says the same thing with the per-stream index spelled out:
+ *
+ *   s_hat[t, j] = ns[t, j] * rms_a[t, j / n_embd]                     loop_adapter.cu:459, :474
+ *   R_out[t, j] = a + gs_eff[j] * (s_hat - a) + gm_eff[j] * delta                :461, :479
+ *
+ * Its primitives: `GroupedStandardRMSNorm.forward` is `normed.reshape(orig_shape) * self.weight` with
+ * `normed = grouped * rsqrt(mean(grouped * grouped) + eps)` (layers.py:83-87) at
+ * `group_size = hidden_size` = 2560, one group per (token, stream) (:99-100), and `rms_per_stream` is
+ * `sqrt(mean(grouped * grouped, -1) + eps)` with eps INSIDE the sqrt (:65-70); `kRmsEps = 1e-6f` at
+ * loop_adapter.cu:28. The gates are `gs_eff = torch.tanh(g_state_base + g_state_pass[pi] +
+ * g_state_rem[ri])` and a `gm_eff` with no tanh (:116-122, :128-129), and `norm_s.weight`,
+ * `norm_a.weight` and the mixer's `norm.weight` are used exactly as published (:124-125, :174) -- no `1 +`
+ * anywhere. The mixer, `HCPreFoldedCrossPassMixer.forward`:
+ *
+ *   u = self.norm(m_prev.float()); delta = (u @ self.mix_a_t) @ self.mix_b_t   layers.py:230-231
+ *   out = xf + self.dk_eff * xf + self.g_eff * delta                                :233
+ *
+ * and the anchor is the stream at the core's entrance, never refreshed: `anchor = hidden_states` at
+ * modeling_looped_qwen4_exp.py:891, read at :915 as `x = self.workspace_entries[p - 1](anchor,
+ * m_prev)`, with `m_prev = x` at :942.
+ *
+ * Our side is the packer's table read by the op sequence the plugin actually issues, in the operand
+ * dtypes that sequence uses: arch/qwen4exp_fp8/qwen4exp_fp8.cpp:2255-2317 declares `rmsnorm_p` over
+ * both halves of the [2 * rows][HC] state, `row_rms` (F32 out) over one of them, an F32->BF16 `cast`,
+ * two `mul`s that ride `ws_gs` and `wa_1mgs` down the two halves, an `add`, a `scale_rows`, and then
+ * `lora_shrink`/`lora_expand` for the rank-128 patch; :2665-2722 is the order they are issued in. Each
+ * op's arithmetic is the host reference's -- `ref_rmsnorm_p` (libref/ref_elementwise.cpp:59,
+ * weightless, eps inside), `ref_row_rms` (libref/ref_gen.cpp:1251-1258), `ref_mul` and `ref_add`
+ * through `elementwise2` (one rounding of the F32 product or sum to BF16, one row broadcast down the
+ * rows), `ref_scale_rows` (libref/ref_elementwise.cpp:622, `y = narrow(x * v)` with `v` the BF16 scale
+ * widened, no `add` operand here) and `ref_lora_shrink`/`ref_lora_expand` (libref/ref_lora.cpp: `t`
+ * stays F32, then `d = sc * acc` with one rounding on `y + d`).
+ *
+ * The tolerance is the two deviations this build keeps on purpose, added in quadrature, and it was
+ * written down before the first run rather than fitted to one. The study in
+ * build/looped-ref/numerics-parity.md measured, on 80 synthetic tokens through this same composed
+ * step: the F32->BF16 narrowing of the per-row scale, 4.059e-3 (:129), rising to 5.469e-3 once the row
+ * goes through the i8 codes the trunk reads (:108, where 2.585e-3 at the entry becomes 5.469e-3, a
+ * factor 2.12); and the one-group-per-token normalisation, 5.209e-3 (:130). Quadrature gives 6.6e-3 on
+ * the step and 1.4e-2 through the codes; both bounds below carry a margin for a row distribution other
+ * than the study's. The separation that matters is the one to the structural arms in the same table:
+ * 4.972e-1 for the norm gain read as `1 + w` (:131), 1.402e+0 for the two anchor operands exchanged
+ * (:132), 1.126e+0 for all four together (:128). Those are one hundred times the bound, so no arm here
+ * can be made to pass by loosening a digit -- and equally, a pass at 1e-2 does not mean the chain is
+ * bit-exact, only that it is structurally right.
+ *
+ * What this does NOT cover, stated so that it is not mistaken for coverage: the reference's four-stream
+ * grouped norm is modelled at OUR group size on the reference side too only where noted -- no: it is
+ * modelled at the reference's 2560 there and at our 10240 on our side, because that difference is one
+ * of the deviations under measurement. Only core step 0's mixer runs per pass; the other fifteen, the
+ * rank-16 trunk sites, the coda and the LoopCD read are outside this step. Rows are synthetic -- the
+ * adapter carries weights, not activations -- with the study's row model: a lognormal per-row
+ * magnitude, a per-stream scale spread of sigma 0.25, and one channel in a hundred at twenty times its
+ * stream. The group-size deviation's share of the error scales with that sigma; the two order-1e0
+ * deviations do not depend on it at all.
+ */
+
+/* What the two arms below mean, and what this file can and cannot know.
+ *
+ * Arm (c) is the reference's own operand order (`layers.py:153-161`): `gs_eff * norm_s` down the
+ * refreshed half, `1 - gs_eff` -- no norm gain at all -- down the anchor half, and `row_rms` read
+ * from the anchor. Arm (a) is the wiring this tree shipped until the entry operand-order repair:
+ * the same two gain rows on the opposite halves, with the norm weights still folded into both. The
+ * numbers say the difference is not rounding -- 5.1e-3 against 1.35, and arm (b) shows that moving
+ * `row_rms` alone, leaving the gains crossed, does not close it.
+ *
+ * A harness models an operand sequence; it does not read one. So nothing here can detect a change
+ * to the arch: what this file can do is price both wirings and insist the crossed one stays far,
+ * which is the control that proves the model still distinguishes them. Whether the shipped step
+ * issues arm (c) is pinned by the operand-level case in tests/arch_test.cpp,
+ * `flashnext_the_entry_pairs_each_gain_with_the_reference_stream`, and measured end to end by the
+ * benchmark rerun in build/looped-ref/parity-harness.md. */
+
+/* Derived above, not fitted: quadrature of 4.059e-3 and 5.209e-3 is 6.6e-3, rounded up to 1.0e-2 for
+ * the different row distribution, and the study's own 2.12 amplification through the codes puts the
+ * second at 1.4e-2, rounded up to 2.0e-2. */
+constexpr float kPbBoundEntry = 1.0e-2f;
+constexpr float kPbBoundI8 = 2.0e-2f;
+/* A structural error is what the study measures at order 1e0 (4.972e-1, 1.402e+0, 1.126e+0). Half an
+ * order below that is far enough to be a deliberate claim rather than a fitted threshold. */
+constexpr float kPbFloorDetected = 5.0e-1f;
+
+#define PB_EXPECT(what_, got_, bound_, word_)                                              \
+    do {                                                                                   \
+        ++::radtest::checks();                                                             \
+        if (!((got_) <= (bound_))) {                                                       \
+            char pb_msg_[320];                                                             \
+            std::snprintf(pb_msg_, sizeof pb_msg_, "%s: %s %g relative L2, over the bound of %g", \
+                          (what_), (word_), (double) (got_), (double) (bound_));           \
+            ::radtest::fail(__FILE__, __LINE__, pb_msg_);                                  \
+        }                                                                                  \
+    } while (0)
+
+#define PB_EXPECT_MIN(what_, got_, floor_, word_)                                          \
+    do {                                                                                   \
+        ++::radtest::checks();                                                             \
+        if (!((got_) >= (floor_))) {                                                       \
+            char pb_msg_[320];                                                             \
+            std::snprintf(pb_msg_, sizeof pb_msg_,                                         \
+                          "%s: %s %g relative L2, under the detection floor of %g -- the " \
+                          "deviation this case exists to catch has moved",                 \
+                          (what_), (word_), (double) (got_), (double) (floor_));           \
+            ::radtest::fail(__FILE__, __LINE__, pb_msg_);                                  \
+        }                                                                                  \
+    } while (0)
+
+/* A float through BF16 and back: what the card holds in the buffer the next op reads. Spelled here
+ * rather than taken from abi/rad_plugin.h so that this side of the comparison is an independent
+ * reading of round-to-nearest-even (it is the rule `exact_bf16` above already states). */
+float pb_bf16(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return v;                 /* NaN stays NaN */
+    const uint32_t h = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+    uint32_t w = h << 16;
+    float f;
+    std::memcpy(&f, &w, 4);
+    return f;
+}
+
+/* Deterministic xorshift with a Box-Muller on top. Not std::mt19937 with std::normal_distribution:
+ * that pair is not reproducible across standard libraries, and a parity number that moves when the
+ * toolchain moves cannot be pinned. */
+struct PbRng {
+    uint64_t s;
+    explicit PbRng(uint64_t seed) : s(seed) {}
+    float unit() {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        return (float) ((s >> 11) & 0x1fffffffffffffull) * (1.0f / 9007199254740992.0f);
+    }
+    float norm() {
+        float u1 = unit();
+        if (u1 < 1e-9f) u1 = 1e-9f;
+        return std::sqrt(-2.0f * std::log(u1)) * std::cos(6.283185307179586f * unit());
+    }
+};
+
+/* One token's HC stream, in the shape the study used: a lognormal magnitude for the row, one scale per
+ * 2560-wide stream with a sigma-0.25 spread, and a sink channel in one out of a hundred. Held as
+ * BF16-rounded floats, because a BF16 buffer is where an activation lives. */
+std::vector<float> pb_row(PbRng* rng, float scale) {
+    float st[4];
+    for (int c = 0; c < 4; ++c) st[c] = std::exp(rng->norm() * 0.25f);
+    const float mag = std::exp(rng->norm() * 1.2f) * scale;
+    std::vector<float> x(kHc);
+    for (int64_t j = 0; j < kHc; ++j) {
+        const float sink = rng->unit() < 0.01f ? 20.0f : 1.0f;
+        x[(size_t) j] = pb_bf16(mag * st[j / kHidden] * rng->norm() * sink);
+    }
+    return x;
+}
+
+float pb_rel(const std::vector<float>& a, const std::vector<float>& b) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = (double) a[i] - (double) b[i];
+        num += d * d;
+        den += (double) b[i] * (double) b[i];
+    }
+    return den > 0.0 ? (float) std::sqrt(num / den) : 0.0f;
+}
+
+/* The trunk's activation quantiser as the rank-16 `lora_shrink` sees it: the unnormalised width-128
+ * Hadamard (`kLoraTransformWidth` at core/lora/lora.cpp:323, the butterfly at
+ * libref/ref_common.h:596-605), then symmetric int8 with one scale per 128-column group --
+ * `q = round(x * 127 / amax)`, `scale = amax / 127`, round-to-nearest-even saturating at the type's
+ * range (libref/ref_quant.cpp:100-131, libref/ref_common.h:180-184 and :196). The `sqrt(g)` the
+ * reference's returned scale carries cancels between the quantiser and the dot product, so it is left
+ * out. The unnormalised basis is the packer's own convention (core/lora/lora.cpp:1046-1071: for the
+ * unnormalised H, `<H(A)/128, H(x)> = <A, x>`); `accepts_fwht128_input` (core/lora/lora.cpp:331-350)
+ * is what allows group 128 beside group 256. */
+void pb_fwht128(float* v) {
+    for (int h = 1; h < 128; h <<= 1)
+        for (int i = 0; i < 2 * h; i += 2 * h)
+            for (int j = 0; j < h; ++j) {
+                const float a = v[i + j], b = v[i + j + h];
+                v[i + j] = a + b;
+                v[i + j + h] = a - b;
+            }
+}
+
+struct PbQ {
+    std::vector<float> deq;
+    std::vector<int8_t> code;
+};
+
+PbQ pb_i8(const std::vector<float>& x) {
+    PbQ r;
+    r.deq.resize(x.size());
+    r.code.resize(x.size(), 0);
+    for (size_t b = 0; b + 128 <= x.size(); b += 128) {
+        float h[128], amax = 0.0f;
+        for (int i = 0; i < 128; ++i) h[i] = x[b + (size_t) i];
+        pb_fwht128(h);
+        for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(h[i]));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const float sc = amax > 0.0f ? amax / 127.0f : 0.0f;
+        for (int i = 0; i < 128; ++i) {
+            float q = std::nearbyintf(h[i] * inv);
+            if (q > 127.0f) q = 127.0f;
+            if (q < -128.0f) q = -128.0f;
+            r.code[b + (size_t) i] = (int8_t) q;
+            r.deq[b + (size_t) i] = (float) r.code[b + (size_t) i] * sc;
+        }
+    }
+    return r;
+}
+
+/* ------------------------------------------------------------------ one package, two readings */
+/* The fold and the catalogue out of one Adapter: the reference side reads the F32 tensors the fold
+ * read, our side reads what the fold wrote. An Adapter is not movable, so the cache holds it by
+ * pointer and lets it live to the end of the process -- the checkpoint block plus a packed table that
+ * every case below still needs. */
+struct PbPkg {
+    loop::Adapter ad;
+    std::vector<Factor> f;
+};
+
+const PbPkg* pb_pkg(const std::string& dir, int passes) {
+    static std::map<std::string, PbPkg*> cache;
+    const std::string key = dir + "@" + std::to_string(passes);
+    const auto hit = cache.find(key);
+    if (hit != cache.end()) return hit->second;
+    PbPkg* p = new PbPkg();
+    std::string err;
+    if (p->ad.load(dir, passes, &err) != RAD_OK) {
+        delete p;
+        throw std::runtime_error("the parity package " + key + " refused to load: " + err);
+    }
+    if (p->ad.pack(&p->f, &err) != RAD_OK) {
+        delete p;
+        throw std::runtime_error("the parity package " + key + " refused to pack: " + err);
+    }
+    return cache.emplace(key, p).first->second;
+}
+
+/* The published checkpoint's values with realistic distributions. The fold fixture's 0.5 and 0.25 are
+ * right for a bit-exact expectation and useless for a magnitude; here the three norm weights carry the
+ * published signature (mean 0.99, standard deviation about 0.008), the conditioning carries the
+ * published spread, and the low-rank factors are small and dense. Only the entry and core step 0's
+ * mixer are filled -- the other fifteen mixers pack as zeros and are never read. */
+void poke_generated(const Fixture& fx, const std::string& name, PbRng* rng, float sigma, float offset) {
+    const Spec* s = spec_of(fx.specs, name);
+    size_t n = 1;
+    for (int64_t d : s->shape) n *= (size_t) d;
+    std::vector<float> buf(n);
+    for (size_t i = 0; i < n; ++i) buf[i] = offset + sigma * rng->norm();
+    size_t off = 0;
+    for (const Spec& t : fx.specs) {
+        if (&t == s) break;
+        off += spec_bytes(t);
+    }
+    int fd = ::open(fx.st_path.c_str(), O_WRONLY);
+    if (fd < 0) throw std::runtime_error("cannot reopen " + fx.st_path);
+    const ssize_t w = ::pwrite(fd, buf.data(), buf.size() * 4, (off_t) (8 + fx.header_len + off));
+    ::close(fd);
+    if (w != (ssize_t) (buf.size() * 4))
+        throw std::runtime_error("cannot write " + name + " into the fixture");
+}
+
+const Fixture& parity_fixture() {
+    static const Fixture fx = [] {
+        Fixture f = make_fixture(full_grammar(), sidecar_json({}));
+        PbRng r(0x5eed20261203ull);
+        poke_generated(f, "workspace_entry.norm_s.weight", &r, 0.007924f, 0.992091f);
+        poke_generated(f, "workspace_entry.norm_a.weight", &r, 0.007944f, 0.989934f);
+        poke_generated(f, "core_steps.0.mixer.norm.weight", &r, 0.007444f, 0.991751f);
+        poke_generated(f, "workspace_entry.g_state_base", &r, 0.004617f, -0.000292f);
+        poke_generated(f, "workspace_entry.g_state_pass", &r, 0.003017f, -0.000110f);
+        poke_generated(f, "workspace_entry.g_state_rem", &r, 0.003017f, -0.000110f);
+        poke_generated(f, "workspace_entry.g_mix_base", &r, 0.003165f, 0.000011f);
+        poke_generated(f, "workspace_entry.g_mix_pass", &r, 0.002839f, -0.000008f);
+        poke_generated(f, "workspace_entry.g_mix_rem", &r, 0.002839f, -0.000008f);
+        poke_generated(f, "core_steps.0.mixer.gamma", &r, 0.003614f, 0.000002f);
+        poke_generated(f, "core_steps.0.mixer.gamma_pass", &r, 0.003614f, 0.0f);
+        poke_generated(f, "core_steps.0.mixer.gamma_rem", &r, 0.003614f, 0.0f);
+        poke_generated(f, "core_steps.0.mixer.delta_kappa", &r, 0.004368f, 0.001702f);
+        poke_generated(f, "core_steps.0.mixer.dkappa_pass", &r, 0.004368f, 0.0f);
+        poke_generated(f, "core_steps.0.mixer.dkappa_rem", &r, 0.004368f, 0.0f);
+        poke_generated(f, "workspace_entry.entry_a", &r, 0.02f, 0.0f);
+        poke_generated(f, "workspace_entry.entry_b", &r, 0.02f, 0.0f);
+        poke_generated(f, "core_steps.0.mixer.mix_a", &r, 0.02f, 0.0f);
+        poke_generated(f, "core_steps.0.mixer.mix_b", &r, 0.02f, 0.0f);
+        return f;
+    }();
+    return fx;
+}
+
+/* ------------------------------------------------------------------ the model */
+/* The packer's slot rule, transcribed from core/loop/loop_adapter.cpp:1031-1034 and :1109-1115, which
+ * is `_clamp_slot` (layers.py:196): extra pass p reads slot p-1 of the pass family and T-1-p of the
+ * remaining family, each capped at the extent and at `t_max - 2` when the sidecar names a t_max. */
+struct PbSlots {
+    std::vector<int> ps, rs;
+    int Q = 0;
+};
+
+PbSlots pb_slots(const loop::Adapter& ad, int passes) {
+    const loop::LoopConfig& c = ad.config();
+    PbSlots s;
+    s.Q = passes > 1 ? passes - 1 : 0;
+    const int64_t cond = c.max_passes - 1;
+    for (int p = 1; p <= s.Q; ++p) {
+        const int64_t idx[2] = { p - 1, passes - 1 - p };
+        int64_t cap = cond - 1;
+        if (c.max_slot() >= 0 && c.max_slot() < cap) cap = c.max_slot();
+        if (cap < 0) cap = 0;
+        s.ps.push_back((int) (idx[0] < cap ? idx[0] : cap));
+        s.rs.push_back((int) (idx[1] < cap ? idx[1] : cap));
+    }
+    return s;
+}
+
+std::vector<float> pb_widen(const Factor& f) {
+    const size_t n = f.bytes.size() / (f.dtype == RAD_F32 ? 4u : 2u);
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = f.dtype == RAD_F32 ? f32_at(f, i) : bf16_as_f32(f, i);
+    return v;
+}
+
+const float* pb_cat(const loop::Adapter& ad, const char* name) {
+    const float* p = ad.data(name);
+    if (!p) throw std::runtime_error(std::string("the parity package carries no ") + name);
+    return p;
+}
+
+/* Every operand both sides read, widened once. A BF16 factor widened is exact, so nothing is lost and
+ * both sides can index the same way. */
+struct PbOps {
+    std::vector<float> ea, eb, ws, wm, es, ma, mb, gam, dk;   /* the packed table */
+    std::vector<float> ea_pre, ws_pre, wm_pre, ma_pre;        /* the readings the fold no longer makes */
+    const float *ns = nullptr, *na = nullptr, *nw = nullptr;
+    const float *c_a = nullptr, *c_b = nullptr, *c_ma = nullptr, *c_mb = nullptr;
+    const float *gsb = nullptr, *gsp = nullptr, *gsr = nullptr;
+    const float *gmb = nullptr, *gmp = nullptr, *gmr = nullptr;
+    const float *g0 = nullptr, *gp = nullptr, *gr = nullptr;
+    const float *dk0 = nullptr, *dkp = nullptr, *dkr = nullptr;
+    PbSlots slot;
+};
+
+PbOps pb_ops(const PbPkg& p, int passes) {
+    PbOps o;
+    const loop::Adapter& ad = p.ad;
+    auto packed = [&](const char* name) {
+        const Factor* f = factor_of(p.f, name);
+        if (!f) throw std::runtime_error(std::string("pack() emitted no factor named ") + name);
+        return pb_widen(*f);
+    };
+    o.ea = packed("loop.entry_a");
+    o.eb = packed("loop.entry_b");
+    o.ws = packed("loop.ws_gs");
+    o.wm = packed("loop.wa_1mgs");
+    o.es = packed("loop.entry_scale");
+    o.ma = packed("loop.mix_a");                 /* core step 0 is the first core_len-major slice */
+    o.mb = packed("loop.mix_b");
+    o.gam = packed("loop.gamma_scale");
+    o.dk = packed("loop.dk1");
+    o.ns = pb_cat(ad, "workspace_entry.norm_s.weight");
+    o.na = pb_cat(ad, "workspace_entry.norm_a.weight");
+    o.nw = pb_cat(ad, "core_steps.0.mixer.norm.weight");
+    o.c_a = pb_cat(ad, "workspace_entry.entry_a");
+    o.c_b = pb_cat(ad, "workspace_entry.entry_b");
+    o.c_ma = pb_cat(ad, "core_steps.0.mixer.mix_a");
+    o.c_mb = pb_cat(ad, "core_steps.0.mixer.mix_b");
+    o.gsb = pb_cat(ad, "workspace_entry.g_state_base");
+    o.gsp = pb_cat(ad, "workspace_entry.g_state_pass");
+    o.gsr = pb_cat(ad, "workspace_entry.g_state_rem");
+    o.gmb = pb_cat(ad, "workspace_entry.g_mix_base");
+    o.gmp = pb_cat(ad, "workspace_entry.g_mix_pass");
+    o.gmr = pb_cat(ad, "workspace_entry.g_mix_rem");
+    o.g0 = pb_cat(ad, "core_steps.0.mixer.gamma");
+    o.gp = pb_cat(ad, "core_steps.0.mixer.gamma_pass");
+    o.gr = pb_cat(ad, "core_steps.0.mixer.gamma_rem");
+    o.dk0 = pb_cat(ad, "core_steps.0.mixer.delta_kappa");
+    o.dkp = pb_cat(ad, "core_steps.0.mixer.dkappa_pass");
+    o.dkr = pb_cat(ad, "core_steps.0.mixer.dkappa_rem");
+    o.slot = pb_slots(ad, passes);
+
+    /* Rebuild the two readings the fold no longer makes, so the case can price them. Each is the
+     * fold's arithmetic in the fold's order: one product, rounded once to BF16. `wm_pre` and `wm_gain`
+     * are the same number -- the `(1 + norm_a)` anchor gain -- reached from the two different arms that
+     * want it. */
+    const int64_t R = kMixerRank, two = 2 * kHc;
+    o.ea_pre.resize((size_t) (R * two));
+    for (int64_t r = 0; r < R; ++r)
+        for (int64_t j = 0; j < two; ++j)
+            o.ea_pre[(size_t) (r * two + j)] =
+                pb_bf16(o.c_a[r * two + j] * (1.0f + (j < kHc ? o.ns[j] : o.na[j - kHc])));
+    o.ma_pre.resize((size_t) (R * kHc));
+    for (int64_t r = 0; r < R; ++r)
+        for (int64_t j = 0; j < kHc; ++j)
+            o.ma_pre[(size_t) (r * kHc + j)] = pb_bf16(o.c_ma[r * kHc + j] * (1.0f + o.nw[j]));
+    const size_t qhc = (size_t) (o.slot.Q * kHc);
+    o.ws_pre.resize(qhc);
+    o.wm_pre.resize(qhc);
+    for (int q = 0; q < o.slot.Q; ++q) {
+        const float* g1 = o.gsp + (int64_t) o.slot.ps[q] * kHc;
+        const float* g2 = o.gsr + (int64_t) o.slot.rs[q] * kHc;
+        for (int64_t j = 0; j < kHc; ++j) {
+            const float g = std::tanh(o.gsb[j] + g1[j] + g2[j]);
+            o.ws_pre[(size_t) (q * kHc + j)] = pb_bf16(g * (1.0f + o.ns[j]));
+            o.wm_pre[(size_t) (q * kHc + j)] = pb_bf16((1.0f - g) * (1.0f + o.na[j]));
+        }
+    }
+    return o;
+}
+
+/* The gates of extra pass `q` as the reference stages them: three terms summed, the `tanh` on the
+ * state gate only (layers.py:116-122, :128-129). */
+void pb_gates(const PbOps& o, int q, std::vector<float>* gs, std::vector<float>* gm) {
+    const float* g1 = o.gsp + (int64_t) o.slot.ps[q] * kHc;
+    const float* g2 = o.gsr + (int64_t) o.slot.rs[q] * kHc;
+    const float* m1 = o.gmp + (int64_t) o.slot.ps[q] * kHc;
+    const float* m2 = o.gmr + (int64_t) o.slot.rs[q] * kHc;
+    gs->resize(kHc);
+    gm->resize(kHc);
+    for (int64_t j = 0; j < kHc; ++j) {
+        (*gs)[j] = std::tanh(o.gsb[j] + g1[j] + g2[j]);
+        (*gm)[j] = o.gmb[j] + m1[j] + m2[j];
+    }
+}
+
+/* The reference's entry, term by term in F32 and rounded once at the end -- `out.to(orig_dtype)`,
+ * layers.py:162. `af` is the anchor, `sf` the previous pass's stream. */
+void pb_ref_entry(const PbOps& o, int q, const std::vector<float>& af, const std::vector<float>& sf,
+                  std::vector<float>* out) {
+    std::vector<float> gs, gm;
+    pb_gates(o, q, &gs, &gm);
+    std::vector<float> ns(kHc), cat((size_t) (2 * kHc));
+    float inv_s[4], inv_a[4], rms_a[4];
+    for (int c = 0; c < 4; ++c) {                       /* one group per stream, 2560 wide */
+        float ss = 0.0f, sa = 0.0f;
+        for (int64_t j = (int64_t) c * kHidden; j < (int64_t) (c + 1) * kHidden; ++j) {
+            ss += sf[j] * sf[j];
+            sa += af[j] * af[j];
+        }
+        inv_s[c] = 1.0f / std::sqrt(ss / (float) kHidden + 1e-6f);        /* layers.py:86 */
+        inv_a[c] = 1.0f / std::sqrt(sa / (float) kHidden + 1e-6f);
+        rms_a[c] = std::sqrt(sa / (float) kHidden + 1e-6f);               /* :69, eps inside */
+    }
+    for (int64_t j = 0; j < kHc; ++j) {
+        const int c = (int) (j / kHidden);
+        ns[j] = sf[j] * inv_s[c] * o.ns[j];                               /* :86-87, raw weight */
+        cat[j] = ns[j];                                                   /* :159, ns first */
+        cat[kHc + j] = af[j] * inv_a[c] * o.na[j];                        /* na second */
+    }
+    const int64_t R = kMixerRank;
+    std::vector<float> t(R, 0.0f);                                        /* :160 */
+    for (int64_t r = 0; r < R; ++r) {
+        const float* a = o.c_a + r * 2 * kHc;
+        float acc = 0.0f;
+        for (int64_t k = 0; k < 2 * kHc; ++k) acc += cat[k] * a[k];
+        t[r] = acc;
+    }
+    out->resize(kHc);
+    for (int64_t j = 0; j < kHc; ++j) {
+        const float* b = o.c_b + j * R;
+        float dl = 0.0f;
+        for (int64_t r = 0; r < R; ++r) dl += t[r] * b[r];
+        const float s_hat = ns[j] * rms_a[j / kHidden];                   /* :158, cu:474 */
+        (*out)[j] = af[j] + gs[j] * (s_hat - af[j]) + gm[j] * dl;         /* :161 */
+        (*out)[j] = pb_bf16((*out)[j]);                                   /* :162 */
+    }
+}
+
+/* The reference's mixer of core step 0 (layers.py:228-233): `x` is what the entry produced and `sf`
+ * the same previous-pass stream the entry read (`x = pass_mixers[i](x, m_prev)`,
+ * modeling_looped_qwen4_exp.py:923). */
+void pb_ref_mixer(const PbOps& o, int q, const std::vector<float>& x, const std::vector<float>& sf,
+                  std::vector<float>* out) {
+    const float* m1 = o.gp + (int64_t) o.slot.ps[q] * kHc;
+    const float* m2 = o.gr + (int64_t) o.slot.rs[q] * kHc;
+    const float* b1 = o.dkp + (int64_t) o.slot.ps[q] * kHc;
+    const float* b2 = o.dkr + (int64_t) o.slot.rs[q] * kHc;
+    std::vector<float> u(kHc);
+    for (int c = 0; c < 4; ++c) {
+        float ss = 0.0f;
+        for (int64_t j = (int64_t) c * kHidden; j < (int64_t) (c + 1) * kHidden; ++j) ss += sf[j] * sf[j];
+        const float inv = 1.0f / std::sqrt(ss / (float) kHidden + 1e-6f);
+        for (int64_t j = (int64_t) c * kHidden; j < (int64_t) (c + 1) * kHidden; ++j)
+            u[j] = sf[j] * inv * o.nw[j];                                 /* :230 */
+    }
+    const int64_t R = kMixerRank;
+    std::vector<float> t(R, 0.0f);
+    for (int64_t r = 0; r < R; ++r) {
+        const float* a = o.c_ma + r * kHc;
+        float acc = 0.0f;
+        for (int64_t k = 0; k < kHc; ++k) acc += u[k] * a[k];
+        t[r] = acc;                                                       /* :231 */
+    }
+    out->resize(kHc);
+    for (int64_t j = 0; j < kHc; ++j) {
+        const float* b = o.c_mb + j * R;
+        float dl = 0.0f;
+        for (int64_t r = 0; r < R; ++r) dl += t[r] * b[r];
+        const float g = o.g0[j] + m1[j] + m2[j];
+        const float dk = o.dk0[j] + b1[j] + b2[j];
+        (*out)[j] = pb_bf16(x[j] + dk * x[j] + g * dl);                   /* :233, then .to() */
+    }
+}
+
+/* The arms. Each is one statement about the issued sequence; all of them read the SAME packed table,
+ * so what separates (a), (b) and (c) is only where the graph puts each operand. */
+enum PbArm { PB_BEFORE, PB_A, PB_B, PB_C, PB_C_GAIN, PB_ARMS };
+const char* const kPbArmName[PB_ARMS] = {
+    "shipped, before the norm fix",
+    "(a) deviation 2 fixed only",
+    "(b) a + row_rms on the anchor half",
+    "(c) b + the raw anchor as the base term",
+    "(c') c, keeping (1-gs)*(1+norm_a)",
+};
+
+/* The entry as our graph produces it. `bh` is the running stream the pass continues with and `cat0`
+ * is the refreshed half of `cat`, which the mixer's shrink reads afterwards -- the buffer stays live
+ * between the two, so both are outputs. */
+void pb_our_entry(const PbOps& o, int q, PbArm arm, const std::vector<float>& af,
+                  const std::vector<float>& sf, std::vector<float>* bh, std::vector<float>* cat0) {
+    const bool pre_fix = arm == PB_BEFORE;
+    const bool uncross = arm == PB_C || arm == PB_C_GAIN;
+    const bool rms_anchor = arm == PB_B || arm == PB_C || arm == PB_C_GAIN;
+    const bool keep_gain = arm == PB_C_GAIN;
+
+    /* st[0:HC] is refreshed from the running stream each pass; st[HC:2HC] keeps the anchor the prelude
+     * wrote and is never refreshed (qwen4exp_fp8.cpp:2665-2668 and :2677-2680). */
+    const std::vector<float>& st0 = sf;   /* the refreshed half  */
+    const std::vector<float>& st1 = af;   /* the anchor half     */
+
+    /* op_norm: `rmsnorm_p` over each half as one 10240-wide group -- weightless, eps inside
+     * (ref_elementwise.cpp:59-62) -- stored BF16, because `cat` is a BF16 buffer. */
+    std::vector<float> cat((size_t) (2 * kHc));
+    for (int h = 0; h < 2; ++h) {
+        const std::vector<float>& s = h == 0 ? st0 : st1;
+        float ss = 0.0f;
+        for (int64_t j = 0; j < kHc; ++j) ss += s[j] * s[j];
+        const float inv = 1.0f / std::sqrt(ss / (float) kHc + 1e-6f);
+        for (int64_t j = 0; j < kHc; ++j) cat[(size_t) (h * kHc + j)] = pb_bf16(s[j] * inv);
+    }
+    *cat0 = std::vector<float>(cat.begin(), cat.begin() + kHc);
+
+    /* op_rms then op_cast: `row_rms` over ONE half (ref_gen.cpp:1251-1258), F32 out, narrowed to BF16
+     * by the cast the graph runs before scale_rows. */
+    const std::vector<float>& rms_src = rms_anchor ? st1 : st0;
+    float ss = 0.0f;
+    for (int64_t j = 0; j < kHc; ++j) ss += rms_src[j] * rms_src[j];
+    const float rsb = pb_bf16(std::sqrt(ss / (float) kHc + 1e-6f));
+
+    /* The two `op_gate` rows, the `add`, and `scale_rows` with no `add` operand. In the shipped
+     * ordering `wa_1mgs` rides cat[0:HC], the refreshed half, and `ws_gs` rides the anchor half
+     * (qwen4exp_fp8.cpp:2687-2690); arm (c) puts each on the half the reference reads it against. */
+    const float* g_row0 = uncross ? (pre_fix ? o.ws_pre.data() : o.ws.data())
+                                  : (pre_fix ? o.wm_pre.data() : o.wm.data());
+    const float* g_row1 = uncross ? (keep_gain ? o.wm_pre.data()
+                                               : (pre_fix ? o.wm_pre.data() : o.wm.data()))
+                                  : (pre_fix ? o.ws_pre.data() : o.ws.data());
+    const float* row0 = g_row0 + (int64_t) q * kHc;
+    const float* row1 = g_row1 + (int64_t) q * kHc;
+    bh->resize(kHc);
+    for (int64_t j = 0; j < kHc; ++j) {
+        const float a = pb_bf16(cat[j] * row0[j]);                  /* mul, one rounding */
+        const float b = pb_bf16(cat[kHc + j] * row1[j]);            /* mul, one rounding */
+        (*bh)[j] = pb_bf16(pb_bf16(a + b) * rsb);                   /* add, then scale_rows */
+    }
+
+    /* op_e_sh / op_e_ex: the rank-128 patch off the same `cat`, `t` in F32 and one rounding on the
+     * add (ref_lora.cpp). This is where the entry's norm gains re-appear after the fold, so a wrong
+     * `entry_a` shows up as a delta error and not a blend error. */
+    const std::vector<float>& ea = pre_fix ? o.ea_pre : o.ea;
+    const int64_t R = kMixerRank;
+    std::vector<float> t(R, 0.0f);
+    for (int64_t r = 0; r < R; ++r) {
+        const float* a = &ea[(size_t) (r * 2 * kHc)];
+        float acc = 0.0f;
+        for (int64_t k = 0; k < 2 * kHc; ++k) acc += cat[k] * a[k];
+        t[r] = acc;
+    }
+    for (int64_t j = 0; j < kHc; ++j) {
+        const float* b = &o.eb[(size_t) (j * R)];
+        float acc = 0.0f;
+        for (int64_t r = 0; r < R; ++r) acc += t[r] * b[r];
+        (*bh)[j] = pb_bf16((*bh)[j] + o.es[(size_t) (q * kHc + j)] * acc);
+    }
+}
+
+/* The mixer as our graph produces it: `op_dk` on the running stream, then `op_m_sh` on the refreshed
+ * half of `cat` -- the weightless norm, with the mixer's own weight folded into `mix_a`'s columns --
+ * then `op_m_ex`. */
+void pb_our_mixer(const PbOps& o, int q, PbArm arm, std::vector<float>* bh,
+                  const std::vector<float>& cat0) {
+    for (int64_t j = 0; j < kHc; ++j) (*bh)[j] = pb_bf16((*bh)[j] * o.dk[(size_t) (q * kHc + j)]);
+    const std::vector<float>& ma = arm == PB_BEFORE ? o.ma_pre : o.ma;
+    const int64_t R = kMixerRank;
+    std::vector<float> t(R, 0.0f);
+    for (int64_t r = 0; r < R; ++r) {
+        const float* a = &ma[(size_t) (r * kHc)];
+        float acc = 0.0f;
+        for (int64_t k = 0; k < kHc; ++k) acc += cat0[k] * a[k];
+        t[r] = acc;
+    }
+    for (int64_t j = 0; j < kHc; ++j) {
+        const float* b = &o.mb[(size_t) (j * R)];
+        float acc = 0.0f;
+        for (int64_t r = 0; r < R; ++r) acc += t[r] * b[r];
+        (*bh)[j] = pb_bf16((*bh)[j] + o.gam[(size_t) (q * kHc + j)] * acc);
+    }
+}
+
+/* One arm across the extra passes. Each side carries its own state forward, so the divergence
+ * compounds the way it does in the run: the reference's `m_prev` is its own last output and ours is
+ * ours (`m_prev = x`, modeling_looped_qwen4_exp.py:942). */
+struct PbPass {
+    float entry = 0.0f, mixed = 0.0f, i8 = 0.0f, codes = 0.0f;
+};
+
+std::vector<PbPass> pb_run(const PbOps& o, PbArm arm, const std::vector<float>& anchor,
+                           const std::vector<float>& first_prev) {
+    std::vector<PbPass> out;
+    std::vector<float> prev_ref = first_prev, prev_our = first_prev;
+    for (int q = 0; q < o.slot.Q; ++q) {
+        std::vector<float> ref_e, our_e, cat0, ref_m, our_m;
+        pb_ref_entry(o, q, anchor, prev_ref, &ref_e);
+        pb_our_entry(o, q, arm, anchor, prev_our, &our_e, &cat0);
+        pb_ref_mixer(o, q, ref_e, prev_ref, &ref_m);
+        our_m = our_e;
+        pb_our_mixer(o, q, arm, &our_m, cat0);
+        const PbQ a = pb_i8(ref_m), b = pb_i8(our_m);
+        size_t diff = 0;
+        for (size_t i = 0; i < a.code.size(); ++i) diff += a.code[i] != b.code[i];
+        PbPass r;
+        r.entry = pb_rel(our_e, ref_e);
+        r.mixed = pb_rel(our_m, ref_m);
+        r.i8 = pb_rel(b.deq, a.deq);
+        r.codes = a.code.empty() ? 0.0f : 100.0f * (float) diff / (float) a.code.size();
+        out.push_back(r);
+        prev_ref = ref_m;
+        prev_our = our_m;
+    }
+    return out;
+}
+
+struct PbNumbers {
+    float entry_c = 0.0f, i8_c = 0.0f, entry_ship = 0.0f, i8_ship = 0.0f;
+};
+
+/* Every arm, printed, and the last pass of each taken back for the assertions: the last pass is the
+ * worst, because the state each side carries forward is itself diverged. */
+PbNumbers pb_measure(const PbPkg& p, int passes, const char* label) {
+    const PbOps o = pb_ops(p, passes);
+    PbRng rng(0x1a2b3c4d5e6f7081ull);
+    const std::vector<float> anchor = pb_row(&rng, 1.0f);
+    const std::vector<float> first_prev = pb_row(&rng, 1.15f);
+
+    printf("  parity of the workspace entry against layers.py:152-162 -- %s, T = %d\n", label, passes);
+    printf("  %-36s %-6s %-11s %-11s %-11s %s\n", "arm", "pass", "entry", "+ mixer",
+           "i8 codes", "codes differing");
+    PbNumbers n;
+    for (int a = 0; a < PB_ARMS; ++a) {
+        const std::vector<PbPass> r = pb_run(o, (PbArm) a, anchor, first_prev);
+        for (size_t i = 0; i < r.size(); ++i)
+            printf("  %-36s p%zu   %9.3e %11.3e %11.3e %8.2f %%\n", kPbArmName[a], i + 1,
+                   (double) r[i].entry, (double) r[i].mixed, (double) r[i].i8, (double) r[i].codes);
+        if (r.empty()) continue;
+        if (a == PB_C) { n.entry_c = r.back().entry; n.i8_c = r.back().i8; }
+        if (a == PB_A) { n.entry_ship = r.back().entry; n.i8_ship = r.back().i8; }
+    }
+    /* The harness writes its progress to stderr, so an unflushed stdout would park this table after
+     * the summary instead of beside the case that printed it. */
+    std::fflush(stdout);
+    return n;
+}
+
+TEST(loop_parity_of_the_fold_against_the_reference_expression) {
+    /* The always-running half of the harness: the published grammar with the published distributions
+     * and synthetic rows, so the numbers below exist on any machine and not only next to a checkpoint.
+     * The point of this case is the pair: arm (c) lands inside the tolerance the study's own rounding
+     * numbers predict, and the ordering the graph ships today lands four orders away from it. */
+    PbNumbers n;
+    try {
+        const PbPkg* p = pb_pkg(parity_fixture().dir, 4);
+        n = pb_measure(*p, 4, "the synthetic parity fixture");
+    } catch (const std::exception& e) {
+        ::radtest::fail(__FILE__, __LINE__, std::string("the parity fixture did not run: ") + e.what());
+        return;
+    }
+    PB_EXPECT("arm (c), the reference's own operand order, at the entry", n.entry_c, kPbBoundEntry,
+              "relative L2");
+    PB_EXPECT("arm (c), through the int8 codes the trunk reads", n.i8_c, kPbBoundI8, "relative L2");
+    PB_EXPECT_MIN("the crossed operand order, arm (a), stays far from the reference",
+                  n.entry_ship, kPbFloorDetected, "relative L2");
+}
+
+TEST(loop_parity_on_the_published_checkpoint) {
+    /* The same model over the published factors, where the gates, the norm weights and the two
+     * low-rank entry matrices are the trained ones rather than draws from their measured
+     * distributions. Same gate as the two checkpoint cases above. */
+    const char* env = std::getenv("RAD_LOOP_ADAPTER_REF");
+    const std::string dir = (env && *env) ? env : "/tmp/looped-adapter-ref";
+    if (!is_file(dir + "/ckpt_final.json") || !is_file(dir + "/ckpt_final.safetensors"))
+        SKIP("real-checkpoint parity skipped: %s holds no readable ckpt_final.json / "
+             "ckpt_final.safetensors (set RAD_LOOP_ADAPTER_REF at a directory holding them)",
+             dir.c_str());
+
+    PbNumbers n;
+    try {
+        const PbPkg* p = pb_pkg(dir, 4);
+        n = pb_measure(*p, 4, "the published checkpoint");
+    } catch (const std::exception& e) {
+        ::radtest::fail(__FILE__, __LINE__,
+                        std::string("the published checkpoint parity did not run: ") + e.what());
+        return;
+    }
+    PB_EXPECT("arm (c) on the published factors, at the entry", n.entry_c, kPbBoundEntry,
+              "relative L2");
+    PB_EXPECT("arm (c) on the published factors, through the int8 codes", n.i8_c, kPbBoundI8,
+              "relative L2");
+    PB_EXPECT_MIN("the crossed operand order on the published factors stays far",
+                  n.entry_ship, kPbFloorDetected, "relative L2");
 }
 
 RAD_TEST_MAIN()

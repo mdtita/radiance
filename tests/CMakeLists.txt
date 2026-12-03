@@ -178,9 +178,10 @@ set(RAD_TEST_CPU_BUDGET_museglimmer_test 10)  # Muse Glimmer's trunk and tower g
 # sparse hole, so the fixture costs its header on disk and the load costs the 281 MB host block the
 # header declares, five times over (t_max, skipped(), and two digest loads of the same files), plus
 # the published checkpoint itself when $RAD_LOOP_ADAPTER_REF or /tmp/looped-adapter-ref holds it.
-# Not yet measured: core/loop/loop_adapter.cpp was still landing as this was written, so tighten it
-# to the first real run's figure.
-set(RAD_TEST_CPU_BUDGET_loop_adapter_test 8)  # 2.1 s CPU with the published checkpoint present (RAD_LOOP_ADAPTER_REF); 0.2 s when that case skips, which is every machine without the file
+# The parity harness at the end of the file adds a second fixture (one more 281 MB load and fold, no
+# extra pattern fill) and one more fold of the published checkpoint at four passes, plus about 250
+# million multiply-accumulates of host model over three passes and five arms.
+set(RAD_TEST_CPU_BUDGET_loop_adapter_test 8)  # 5.9 s CPU with the published checkpoint present (RAD_LOOP_ADAPTER_REF), 4.7 s without it and 0.2 s when every checkpoint case skips
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.

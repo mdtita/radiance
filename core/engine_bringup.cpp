@@ -1695,6 +1695,15 @@ int Engine::declare() {
         }
         cfg_.n_spec_head = cfg_.n_spec;
         cfg_.n_spec      = window;
+        /* The verify window and the loop depth together, because they are now a served combination:
+         * every pass of the looped core sees a step of `window + 1` rows a sequence and replays its
+         * own accepted prefix from its own factor block. Stated because the window here is the
+         * resolved one, which is what the conv group's entry count and the state row are sized
+         * from -- not the number on the line. */
+        if (cfg_.loop_passes > 1)
+            RAD_INFO("looped core at %d pass(es) with speculation: the verify window resolves to %d "
+                     "token(s), so a step carries %d row(s) a sequence and each pass keeps its own "
+                     "state and replay factors", cfg_.loop_passes, cfg_.n_spec, cfg_.n_spec + 1);
         RAD_INFO("draft suffix: on -- a host-built step verifies up to %d row(s) of the sequence's own "
                  "history when its last %d token(s) recur (path score >= %.2f); the head drafts %d "
                  "round(s), the verify window is %d", cfg_.draft_suffix_max, cfg_.draft_suffix_min_match,
@@ -1865,17 +1874,25 @@ int Engine::declare() {
                     meta_.arch_id ? meta_.arch_id : "?", plugins_.arch_plugin.c_str());
             return RAD_E_UNSUPPORTED;
         }
-        /* Supervisor's Q-5b: the extra passes are a loop inside one step, and a step whose rows are
-         * speculative drafts cannot be replayed -- a draft rejected at position k would have to rewind
-         * every pass past k as well. Checked against the resolved depth, not the flag: `auto` settles
-         * to the drafter's own operating point above and --draft-suffix widens the window again, so a
-         * container that carries a head is refused even when no depth was named. One pass runs the
-         * core once and needs nothing of the kind. */
-        if (cfg_.loop_passes > 1 && cfg_.n_spec > 0) {
-            RAD_ERR("--loop-passes %d: this deployment speculates at a resolved depth of %d, and a "
-                    "looped core's extra passes cannot be verified against a rejected draft; serve one "
-                    "pass (--loop-passes 1) or no speculation (--num-speculative-tokens 0)",
-                    cfg_.loop_passes, cfg_.n_spec);
+        /* The pairing this design does serve -- extra passes and a speculative window -- needs
+         * nothing refused: every pass keeps its own committed state and its own replay-factor block
+         * (KVGroupPlan::state_copies), acceptance is one per-step fact read by every pass's launch,
+         * and the length rollback already walks every paged group, the per-pass caches included.
+         *
+         * What stays refused is the one drafter shape whose proposals cannot be verified per pass:
+         * a tree. The per-pass attention declares no tree form at all -- a pass gets `attn_paged`
+         * and `kv_store` (arch/qwen4exp_fp8/qwen4exp_fp8.cpp), and both tree paths are guarded by
+         * `draft_pass == 0` -- so a tree step would run its passes against the chain form and
+         * silently score rows the walk never issued. Chain drafting (fixed or adaptive depth, with
+         * or without --draft-suffix, and the traversal verify) is the served shape. */
+        if (cfg_.loop_passes > 1 && draft_tree_) {
+            RAD_ERR("--loop-passes %d with a tree drafter (the model's plugin reports a tree gain, "
+                    "so this deployment verifies trees): a pass of the looped core declares no tree "
+                    "verify, so a tree's rows have no per-pass attention to be verified against. "
+                    "Serve the loop with a chain, which means a container whose plugin reports no "
+                    "tree gain, or draft nothing (--num-speculative-tokens 0), or serve one pass "
+                    "(--loop-passes 1)",
+                    cfg_.loop_passes);
             return RAD_E_UNSUPPORTED;
         }
         std::string why;

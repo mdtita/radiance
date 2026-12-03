@@ -932,13 +932,40 @@ const float* Adapter::data(const std::string& name) const {
  *
  *   - The gains fold into the factor that *consumes* the normalised vector, never into the norm,
  *     because the plugin runs the weightless `rmsnorm_p` (core/gdn/ops_gdn.cpp) and would otherwise
- *     have to carry two more vectors per step. `entry_a` takes `(1 + norm_s.weight)` down its first
- *     `hc_dim` columns and `(1 + norm_a.weight)` down its second, and the entry's blend carries
- *     `gs_eff * (1 + norm_s)` and `(1 - gs_eff) * (1 + norm_a)` instead of the bare gates. That is
- *     exact, not approximated: `delta = cat @ entry_a.T` with `cat` the concatenation of the two
- *     normalised streams, so scaling a stream is the same number as scaling the matching columns of
- *     `a`. The mixer's `mix_a` takes its own norm the same way, which lets the plugin compute
- *     `rmsnorm_p(m_prev)` once per pass and share it across all `core_len` steps.
+ *     have to carry two more vectors per step. `entry_a` takes `norm_s.weight` down its first `hc_dim`
+ *     columns and `norm_a.weight` down its second, and the entry's blend carries `gs_eff * norm_s`
+ *     beside a bare `1 - gs_eff`. That is exact, not approximated: `delta = cat @ entry_a.T` with
+ *     `cat` the concatenation of the two normalised streams, so scaling a stream is the same number
+ *     as scaling the matching columns of `a`. The mixer's `mix_a` takes its own norm the same way,
+ *     which lets the plugin compute `rmsnorm_p(m_prev)` once per pass and share it across all
+ *     `core_len` steps.
+ *
+ *   - The gain is applied RAW, with no `1 +`, on the three tensors this fold reads as norms:
+ *     `workspace_entry.norm_s.weight`, `workspace_entry.norm_a.weight` and each core step's
+ *     `mixer.norm.weight`. All three are `GroupedStandardRMSNorm` in the training-side reference,
+ *     whose forward is `normed.reshape(orig) * self.weight`
+ *     (`build/looped-ref/strata/vllm_looped_qwen38/vllm_looped_qwen38/layers.py:83-87`, staged raw at
+ *     `:124-125` and constructed the same way at `:174`, and applied at `:156-157` and `:230`), and
+ *     the CUDA engine's twin is `yr = xr * inv * wr` with the weight uploaded unmodified
+ *     (`build/looped-ref/strata/engine/src/kernels/cuda/loop_adapter.cu:361-367`, uploaded at
+ *     `:689-713`). `1 +` is reserved, in this repository's own vocabulary, for a genuinely
+ *     zero-centred gamma -- `libr4d/r4d_model_bf16.hip:227-234` ("`wadd` ... is GemmaRMSNorm's `1 +`
+ *     (Qwen3.5, Qwen3-Next and Gemma store a zero-centred gamma)"), `libr4d/r4d_rows.cpp:303`,
+ *     `arch/common/rad_block_hc.h:8-12` -- and these three are not zero-centred. Measured over the
+ *     published checkpoint (mean and standard deviation over the 10240 elements of `workspace_entry.*`
+ *     and `core_steps.0.mixer.*`, read straight out of `/tmp/looped-adapter-ref/ckpt_final.safetensors`
+ *     and agreeing with `build/looped-ref/numerics-parity.md:161-164`):
+ *     `norm_s` 0.992091 / 0.007924, `norm_a` 0.989934 / 0.007944, mixer `norm` 0.991751 / 0.007444 --
+ *     the signature of a raw gain initialised at 1.0 and tuned slightly down. The tensors this fold
+ *     DOES increment are all centred at zero and are so marked at their own lines: `g_state_base`
+ *     -0.000292, `g_mix_base` +0.000011, `delta_kappa` +0.001702, `gamma` +0.000002, `pass_delta`
+ *     +0.000020. Adding 1 to the norms was
+ *     worth a factor of two on the anchor term -- measured 4.972e-1 relative L2 against the reference
+ *     (`numerics-parity.md:131`) -- and 1.2e-3 on the rank-128 patch. Nobody should re-add it: if a
+ *     future checkpoint ships a zero-centred gamma for one of these three, the evidence to check
+ *     first is that tensor's mean, and the two `loop_adapter_test.cpp` cases that pin the raw reading
+ *     (`pack_applies_the_one_tanh_to_the_state_gate_only`,
+ *     `pack_folds_the_grouped_norm_gains_into_the_entry_factors`) are the ones to move with it.
  *
  *   - A LoRA gate goes into B and the module scale stays `alpha / rank` in its own operand.
  *     `y += (x A^T) (gate . B^T)` gates the rank bottleneck, which is the same product as gating the
@@ -1173,15 +1200,18 @@ int Adapter::pack(std::vector<PackedFactor>* out, std::string* err) const {
             if (!slots_fit(t) || !shape_is(t, {cond, hc})) return rc;
         }
 
-        /* `delta = cat @ entry_a.T`, with `cat` the two normalised streams concatenated: `(1 + w)` on
-         * a stream is the same product as `(1 + w)` on the matching columns of `a`. */
+        /* `delta = cat @ entry_a.T`, with `cat` the two normalised streams concatenated: a gain on a
+         * stream is the same product as that gain on the matching columns of `a`. The half order is
+         * the reference's -- `cat = torch.cat([ns, na])` with `ns` the normalised `m_prev` and `na`
+         * the normalised anchor (`layers.py:159`) -- so `norm_s` rides the first `hc` columns and
+         * `norm_a` the second, each read raw for the reason in this file's rule above. */
         std::vector<uint16_t> a((size_t) entry_r * (size_t) two_hc);
         for (int64_t row = 0; row < entry_r; ++row) {
             for (int64_t j = 0; j < hc; ++j)
-                a[(size_t)(row * two_hc + j)] = rad_f32_to_bf16(ea[row * two_hc + j] * (1.0f + norm_s[j]));
+                a[(size_t)(row * two_hc + j)] = rad_f32_to_bf16(ea[row * two_hc + j] * norm_s[j]);
             for (int64_t j = 0; j < hc; ++j)
                 a[(size_t)(row * two_hc + hc + j)] =
-                    rad_f32_to_bf16(ea[row * two_hc + hc + j] * (1.0f + norm_a[j]));
+                    rad_f32_to_bf16(ea[row * two_hc + hc + j] * norm_a[j]);
         }
         PackedFactor fa = new_factor("loop.entry_a", RAD_BF16, {entry_r, two_hc});
         std::memcpy(fa.bytes.data(), a.data(), fa.bytes.size());
@@ -1193,6 +1223,46 @@ int Adapter::pack(std::vector<PackedFactor>* out, std::string* err) const {
         std::memcpy(fb.bytes.data(), b.data(), fb.bytes.size());
         out->push_back(std::move(fb));
 
+        /* The entry's blend, which the reference writes as
+         *
+         *     out = af + gs_eff * (s_hat - af) + gm_eff * delta,
+         *     s_hat = norm_s(sf) * rms_per_stream(af)
+         *
+         * (`layers.py:156-161`, and the CUDA engine's `R_out[idx] = a + gs_eff[j]*(s_hat - a) +
+         * gm_eff[j]*delta` at `loop_adapter.cu:474-479`). Read as three terms it is
+         * `(1 - gs_eff) * af + gs_eff * rms(af) * norm_s(sf) + gm_eff * delta`, and the two
+         * conditioning rows below are the coefficients of its first two terms.
+         *
+         * `wa_1mgs` carries NO norm gain. `na` never appears in the blend: `af` is the raw anchor and
+         * `norm_a` is used only as the second half of `cat`, so the coefficient of the anchor term is
+         * `1 - gs_eff` and nothing else. The arch still gets a raw `af` out of a normalised buffer,
+         * because `rmsnorm_p` divides by the row's rms and `row_rms` returns exactly that divisor --
+         * the product is the row it started from. That identity is what makes the anchor term exact
+         * under the group-size deviation below, and it is why a gain folded onto this row would not
+         * merely be slightly wrong but structurally unable to produce the reference's term at all.
+         *
+         * `ws_gs` carries `gs_eff * norm_s`, because `s_hat` IS `norm_s` applied to the normalised
+         * previous state (`s_hat = ns * rms_a`, with `ns` already multiplied by `norm_s.weight` at
+         * `layers.py:87`). `g_state_base` and `g_mix_base` are gates, not gains, and are never
+         * incremented: they are measured at -0.00029 and +0.00001, i.e. centred at zero, and only
+         * `gs_eff` gets the fold's one `tanh`.
+         *
+         * KNOWN DEVIATION, ON THE RECORD -- the normalisation group size. Both references normalise
+         * per (token, stream) of 2560 and re-impose `rms_a[t*hc + c]` per stream (`layers.py:65-70`
+         * and `:83-88`; `loop_adapter.cu:333-360` and `:474`); this build normalises one group of
+         * 10240 a token. It is not expressible otherwise: `RadOperand::cols` narrows the last
+         * dimension while keeping the declared width as the pitch (abi/rad_runtime.h:895-896, applied
+         * by core/runtime/issue.cpp:34-40), so a per-stream view of a [rows][10240] buffer cannot be
+         * named, `rmsnorm_p` has no `group` parameter (docs/OPS.md:25), and the grouped form costs
+         * four column-sliced issues each of `rmsnorm_p`, `row_rms` and `scale_rows` -- twelve launches
+         * a pass, twenty-four a step, and twelve bytes a token (numerics-parity.md:176-178, 196-197).
+         * Measured size: 5.209e-3 relative L2 on the composed step, pass 2 of T=4 on published gates
+         * (numerics-parity.md:130). The anchor term cancels it -- the same rms multiplies and divides
+         * it -- so only the `gs_eff` cross term is exposed, and it scales with the spread between the
+         * four streams' magnitudes: data-dependent, and larger on real rows than on the sigma-0.25
+         * synthetic ones the study used. Deliberately kept, not overlooked: the parity case in
+         * tests/loop_adapter_test.cpp measures it every run and its stated tolerance accounts for it
+         * by name. */
         std::vector<float> es((size_t) Q * (size_t) hc);
         std::vector<uint16_t> ws(es.size()), wm(es.size());   /* BF16: they are a `mul`'s `b` */
         for (int q = 0; q < Q; ++q) {
@@ -1203,8 +1273,8 @@ int Adapter::pack(std::vector<PackedFactor>* out, std::string* err) const {
             for (int64_t ch = 0; ch < hc; ++ch) {
                 const float gs = std::tanh(gs_base[ch] + gp[ch] + gr[ch]);
                 es[(size_t)(q * hc + ch)] = gm_base[ch] + up[ch] + ur[ch];
-                ws[(size_t)(q * hc + ch)] = rad_f32_to_bf16(gs * (1.0f + norm_s[ch]));
-                wm[(size_t)(q * hc + ch)] = rad_f32_to_bf16((1.0f - gs) * (1.0f + norm_a[ch]));
+                ws[(size_t)(q * hc + ch)] = rad_f32_to_bf16(gs * norm_s[ch]);
+                wm[(size_t)(q * hc + ch)] = rad_f32_to_bf16(1.0f - gs);
             }
         }
         PackedFactor f1 = new_factor("loop.entry_scale", RAD_F32, {(int64_t) Q, hc});
@@ -1219,10 +1289,17 @@ int Adapter::pack(std::vector<PackedFactor>* out, std::string* err) const {
     }
 
     /* ------------------------------------------------- the cross-pass mixers (§2.3)
-     * One norm per core step, and the same `(1 + w)`-into-the-columns fold as the entry, so the
-     * plugin runs `rmsnorm_p(m_prev)` once per pass for all 16 steps. `dk1` carries `1 + dkappa_eff`
+     * One norm per core step, and the same gain-into-the-columns fold as the entry -- the weight read
+     * raw, for the reason at the head of this table -- so the plugin runs `rmsnorm_p(m_prev)` once per
+     * pass for all 16 steps. `dk1` carries `1 + dkappa_eff`
      * because the hyper-connection reads it as a multiplier on the residual and a `+1` at issue is a
-     * pass over 16 x Q x 10240 floats. The two gates differ in dtype on purpose and it is the arch,
+     * pass over 16 x Q x 10240 floats. That `1 +` is the legitimate kind and is not touched by the
+     * rule above: the reference's own mixer line is `out = x + dk_eff*x + g_eff*delta`, i.e.
+     * `(1 + dk_eff) * x + g_eff * delta` (`layers.py:228-234`, `loop_adapter.cu:490-499`), so the
+     * increment is the reference's arithmetic, not a reading of a stored gamma -- and `delta_kappa`
+     * and `gamma` are both measured centred at zero (+0.001702 and +0.000002), which is what a tensor
+     * the `1 +` belongs to looks like. The three norm weights, at 0.99, are what it does not.
+     * The two gates differ in dtype on purpose and it is the arch,
      * not taste: `dk1` is a `mul`'s `b` operand beside BF16 activations and a `mul` row takes one
      * dtype for all three operands (libr4d/r4d_model_bf16.hip:2423), so it is BF16; `gamma_eff` rides
      * `lora_expand`'s `scale`, which that row reads as float (libr4d/r4d_lora_bf16.hip:900), so it
@@ -1266,7 +1343,7 @@ int Adapter::pack(std::vector<PackedFactor>* out, std::string* err) const {
             for (int64_t row = 0; row < mix_r; ++row)
                 for (int64_t j = 0; j < hc; ++j)
                     ma[(size_t)(i * mix_r * hc + row * hc + j)] =
-                        rad_f32_to_bf16(mix_a[row * hc + j] * (1.0f + nw[j]));
+                        rad_f32_to_bf16(mix_a[row * hc + j] * nw[j]);
             for (int64_t j = 0; j < hc * mix_r; ++j)
                 mb[(size_t)(i * hc * mix_r + j)] = rad_f32_to_bf16(mix_b[j]);
             for (int q = 0; q < Q; ++q) {

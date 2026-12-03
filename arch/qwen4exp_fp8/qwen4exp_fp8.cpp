@@ -879,6 +879,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         LP.coda_n = std::min<int64_t>(la->coda_lora_layers, g.n_layer - la->core_end);
         LP.rc = la->coda_lora_rank;
         LP.Q  = la->num_passes > 1 ? la->num_passes - 1 : 0;
+        m.gcfg.loop_passes = la->num_passes;   /* the delta net's per-pass state window */
+        /* Four passes, and the four is the kernels' number rather than ours. A speculating linear
+         * group hands the recurrent update six state-index columns a pass -- three naming that
+         * pass's committed anchor and three naming its replay-factor block, the pair
+         * KVGroupPlan::state_copies carries -- and the fused conv-and-recurrent launcher those
+         * kernels are selected by resolves that row against the state's own head stride:
+         * `sidx_stride * RU_FSTR <= st_head`, at
+         * libhalo/halo_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1000 and again at
+         * libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1208, where RU_FSTR is
+         * 4 * head_v + head_k + 8 = 648 at this head geometry and st_head is head_k * head_v =
+         * 16384 for a K = V = 128 float32 state. 16384 / 648 is 25 columns and six columns a pass
+         * makes that four passes. A fifth is not a slowdown: the launcher returns RAD_E_SHAPE at
+         * the first recurrent update of the first decoded token, which is after the checkpoint is
+         * open and both cards are committed, and nothing reads worse than a shape error from inside
+         * a decode. The staged instantiation of the same kernel is stricter still
+         * (`indices_stride <= RU_TMAX`, 16, at halo :923), so two passes keep it and three and four
+         * take the general one -- correct, slower, and worth knowing before a depth is chosen for
+         * its own sake. Both constants are asserted by name in those two files, so retuning either
+         * makes this line fail to compile instead of arriving as a runtime surprise. */
+        if (la->num_passes > 4 && g.max_spec > 0) {
+            rad_note(b, "--loop-passes %lld with --num-speculative-tokens %d: a speculating looped "
+                        "core carries six recurrent-state index columns a pass and the GDN kernels "
+                        "address that row inside the state head's stride, which fits 25 columns at "
+                        "K = V = 128 -- four passes at most",
+                     (long long) la->num_passes, (int) g.max_spec);
+            return RAD_E_UNSUPPORTED;
+        }
         const int64_t lo = la->core_start, hi = la->core_end;
         const int64_t rc = la->coda_lora_rank;
         if (LP.HC <= 0 || LP.R <= 0 || LP.Mr <= 0 || LP.rank16 <= 0 || LP.core_len <= 0) {
@@ -2178,13 +2205,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      *     s_hat = norm_s(sf) rescaled to the magnitude of af,
      *
      * with `af` the stream as it stands at the head of a pass and `sf` the stream as it entered the
-     * core, taken once and never updated. The packer folds the two norm gains and (1 - gs_eff) into
-     * two conditioning rows -- `ws_gs` = gs_eff * (1 + norm_s), `ws_ga` = (1 - gs_eff) * (1 +
-     * norm_a) -- so the blend is two muls, an add and one scale by the anchor's own rms: four
-     * elementwise rows and a `row_rms`, no weighted norm and no gate operand anywhere. `s_hat` and
-     * `af` differ only in which half of `loopwk.st` they are, so one `rmsnorm_p` and one `row_rms`
-     * walk both halves in one contiguous pass each and produce the two normalised streams and both
-     * rms values -- two launches for what the reference does in four. The mixer is the same shape
+     * core, taken once and never updated -- `af` is the anchor at `layers.py:154` and `modeling_
+     * looped_qwen4_exp.py:891`, `sf` is the running `m_prev`, refreshed at the head of every pass.
+     * The packer folds the state gate and the norm weight into two conditioning rows -- `ws_gs` =
+     * gs_eff * norm_s and `ws_ga` = (1 - gs_eff) alone, no norm gain: `na` is an input to `delta`
+     * and is not in the blend -- so the blend is two muls, an add and one scale by the anchor's own
+     * rms: four elementwise rows and a `row_rms`, no weighted norm and no gate operand anywhere.
+     * `s_hat` and `af` differ in that one is normalised and the other is not, and one scale by the
+     * anchor's rms serves both: `rmsnorm_p` is weightless, so `row_rms(af) * rmsnorm_p(af)` is
+     * `af`, and the same scale rescaled `norm_s(sf)` into `s_hat`. Two launches for what the
+     * reference does in four. The mixer is the same shape
      * without the blend: one mul by `dk1`, a rank-128 shrink of the *previous* pass's normalised
      * stream (the row every core step of a pass reads, so it is computed once a pass, above) and
      * its expand. */
@@ -2199,6 +2229,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         LP.c0 = la->core_start;
         LP.c1 = la->core_end;
         LP.Q  = la->num_passes > 1 ? la->num_passes - 1 : 0;
+        m.gcfg.loop_passes = la->num_passes;   /* as above: the delta net's per-pass window */
         const int64_t lo = la->core_start, hi = la->core_end;
         if (LP.HC <= 0 || LP.R <= 0 || LP.Mr <= 0 || LP.rank16 <= 0 || LP.core_len <= 0) {
             fprintf(stderr, "radiance: qwen4exp: the adapter describes a workspace of HC %lld with "
@@ -2669,25 +2700,34 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
     /* Pass 0: the core's layers, base weights alone, into the trunk's caches. */
     for (int64_t i = 0; i < m.loop.core_len; ++i) layer_body(m.loop.c0 + i, 0);
     for (int p = 1; p <= m.loop.Q; ++p) {
-        /* ---- the workspace entry, once a pass. `af` is the stream as it stands -- pass p - 1's
-         * output, refreshed here -- and `sf` the anchor, written once above and never again. Both
-         * halves are normalised by two column-sliced rows (a slice at n == the column count keeps
-         * the declared pitch), and `row_rms` runs over `af` alone: the blend scales by `af`'s own
-         * magnitude, which is what makes `s_hat` a rescaled `sf` rather than a different vector. */
+        /* ---- the workspace entry, once a pass, in the reference's own operand order
+         * (`layers.py:153-161`, `loop_adapter.cu:474-479`). `sf` is the stream as it stands -- pass
+         * p - 1's output, refreshed here -- and `af` the anchor, written once above and never
+         * again; the names are the reference's, and an earlier revision of this block carried them
+         * the other way round, which put every gain in this block on the wrong stream and left the
+         * entry at relative L2 1.35 against the reference (`build/looped-ref/parity-harness.md`).
+         * Both halves are normalised by two column-sliced rows (a slice at n == the column count
+         * keeps the declared pitch), and `row_rms` runs over `af`, the anchor: the reference's
+         * `s_hat` is `norm_s(sf)` rescaled to the *anchor's* magnitude, and it is the anchor's rms
+         * that the blend multiplies by. That one scale also recovers the anchor unnormalised for
+         * free -- `rmsnorm_p` is weightless, so `cat[HC:2HC] * row_rms(af)` is `af` itself -- which
+         * is why `(1 - gs_eff)` can ride a normalised row here and still deliver the reference's
+         * raw `af` term, and why `norm_a` appears nowhere in this block: in the reference `na` is
+         * an input to the rank-128 `delta` and never part of the blend. */
         RAD_ISSUE_N(c, m.loop.op_copy, T, brows(m.b_h, T), RAD_B(m.loop.ones),
                     bcol(m.loop.st, 0, HC, T));
         RAD_ISSUE_N(c, m.loop.op_norm, T, bcol(m.loop.st, 0, HC, T), bcol(m.loop.cat, 0, HC, T));
         RAD_ISSUE_N(c, m.loop.op_norm, T, bcol(m.loop.st, HC, HC, T),
                     bcol(m.loop.cat, HC, HC, T));
-        RAD_ISSUE_N(c, m.loop.op_rms, T, bcol(m.loop.st, 0, HC, T), brows(m.loop.rs, T));
+        RAD_ISSUE_N(c, m.loop.op_rms, T, bcol(m.loop.st, HC, HC, T), brows(m.loop.rs, T));
         /* `scale_rows` takes its per-row scale in the stream's own dtype, so the F32 rms narrows
          * here: the reference applies this scale in F32 and this build applies it at BF16, about
          * 4e-3 relative. A Stage 4 parity item, named because nothing in the vocabulary avoids it. */
         RAD_ISSUE_N(c, m.loop.op_cast, T, brows(m.loop.rs, T), brows(m.loop.rsb, T));
         RAD_ISSUE_N(c, m.loop.op_gate, T, bcol(m.loop.cat, 0, HC, T),
-                    brow_slice(m.loop.ws_ga, p - 1, 1, HC), brows(m.loop.gs, T));
+                    brow_slice(m.loop.ws_gs, p - 1, 1, HC), brows(m.loop.gs, T));
         RAD_ISSUE_N(c, m.loop.op_gate, T, bcol(m.loop.cat, HC, HC, T),
-                    brow_slice(m.loop.ws_gs, p - 1, 1, HC), brows(m.loop.gn, T));
+                    brow_slice(m.loop.ws_ga, p - 1, 1, HC), brows(m.loop.gn, T));
         RAD_ISSUE_N(c, m.loop.op_add, T, brows(m.loop.gs, T), brows(m.loop.gn, T),
                     brows(m.loop.sum, T));
         RAD_ISSUE_N(c, m.loop.op_scl, T, brows(m.loop.sum, T), brow_slice(m.loop.rsb, 0, T, 1),

@@ -1612,17 +1612,13 @@ int config_parse(int argc, char** argv, Config* c) {
                 "leave --loop-passes out", c->loop_passes);
         return RAD_E_INVAL;
     }
-    /* More than one pass and a speculative window do not go together yet (supervisor Q-5b): the
-     * verify step carries one sequence's rows in pass order, not a window of candidates per pass.
-     * Only a window named on the line is refused here -- `auto` resolves once the container is
-     * open, and startup refuses that pairing where the plugin reports one. */
-    if (c->loop_passes > 1 && c->given.count("--num-speculative-tokens") && c->n_spec > 0) {
-        RAD_ERR("--loop-passes %d with --num-speculative-tokens %d: speculative decoding is not yet "
-                "supported with more than one pass through the looped core; give "
-                "--num-speculative-tokens 0, or keep --loop-passes at 1",
-                c->loop_passes, c->n_spec);
-        return RAD_E_INVAL;
-    }
+    /* More than one pass through the looped core and a speculative window are served together:
+     * every pass keeps its own committed state and its own replay-factor block, named by its own
+     * columns of the state_index row (KVGroupPlan::state_copies, KVManager::state_index_row). What
+     * still cannot be served is a drafter whose proposals are verified as a tree -- the per-pass
+     * cache declares no tree form, so that pairing is refused at bring-up, where the drafter's form
+     * is known rather than here where only the flag is. Only a window named on the line reached
+     * this point anyway: `auto` resolves once the container is open. */
 
     /* KL mode: exactly one direction, each with the inputs it reads. */
     if (!c->kld_record.empty() && !c->kld_ref.empty()) {

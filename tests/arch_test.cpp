@@ -13261,6 +13261,140 @@ TEST(flashnext_a_looped_core_of_only_delta_net_layers_is_refused) {
     CHECK(std::string::npos != err.find("every layer in it is a delta-net layer"));
 }
 
+/* Four passes, and the four is the kernels' number. A speculating looped core hands the GDN
+ * recurrent update six state-index columns a pass -- three naming that pass's committed anchor and
+ * three its replay-factor block -- and the fused conv-and-recurrent launcher resolves that row
+ * against the state's own head stride, `sidx_stride * RU_FSTR <= st_head`
+ * (libhalo/halo_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1000,
+ * libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1208): 16384 / 648 is 25 columns at
+ * K = V = 128, so six columns a pass is four passes. `qwen4exp_fp8.cpp:901-908` refuses a fifth at
+ * declare for exactly that reason, because the alternative is the launcher's `RAD_E_SHAPE` at the
+ * first recurrent update of the first decoded token -- after the checkpoint is open and both cards
+ * are committed. This case pins the boundary and not just the refusal, because a ceiling with nothing
+ * on the inside of it is free to move: five with a draft window is refused, four with the same window
+ * declares, and five with no drafter declares -- without a speculating window the row is one anchor
+ * column a pass, so the bound is not the one that applies (and two with a window, the configuration
+ * shipped today, stays open).
+ *
+ * The refusal is a `rad_note` plus RAD_E_UNSUPPORTED, so it lands in the builder's notes
+ * (tests/arch_fakes.h:339-343) rather than on stderr, which is why this reads `b.notes` where
+ * flashnext_a_looped_core_of_only_delta_net_layers_is_refused reads `stderr_of`. Nothing caps the
+ * fixture's depth: `small_adapter` sets `max_passes` 8 and `num_passes` to whatever it is handed
+ * (tests/arch_test.cpp, at its definition), `--loop-passes` itself is a 1..8 band
+ * (core/config.cpp:748), and the only deeper ceiling is a sidecar's own `max_passes`
+ * (core/loop/loop_adapter.cpp:569), which this fixture answers with 8 -- so five is a depth a real
+ * deployment reaches and no arm here is expressing something the fake cannot. */
+TEST(flashnext_a_loop_core_with_a_speculative_window_stops_at_four_passes) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+
+    /* One arm: a looped declare at one depth and one draft window, with the facts this case reads.
+     * `ws_rows` is the entry conditioning pool's row count, which is the arch's own answer for Q =
+     * passes - 1 and so shows a depth that declared was the depth that was asked for. */
+    struct Arm {
+        int     rc = 0;
+        int     draft = -1;         /* the drafter the declare settled on */
+        bool    entry = false;      /* loop.ws_gs is in the graph: the entry chain was declared */
+        int64_t ws_rows = -1;       /* its rows, -1 when the pool was never declared */
+        std::string note;           /* every note the declare wrote naming --loop-passes */
+    };
+    auto arm = [&](int passes, int spec) {
+        Arm a;
+        RadBuilder b;
+        b.encs = { { "draft_head", u2_head() } };
+        RadBuildCtx ctx = q4_ctx(0, 1);
+        ctx.max_spec = spec;
+        RadLoopAdapter la = small_adapter(passes);
+        ctx.loop_adapter = &la;
+        a.rc = qwen4exp_fp8::declare(&b, &meta, &ctx);
+        a.draft = (int) b.drafter.kind;
+        const int h = buf_named(b, "loop.ws_gs");
+        if (h) { a.entry = true; a.ws_rows = b.bufs[h - 1].d.shape[0]; }
+        for (const std::string& s : b.notes)
+            if (s.find("--loop-passes") != std::string::npos)
+                a.note += (a.note.empty() ? "" : " | ") + s;
+        return a;
+    };
+    /* Every message carries which side of the four-pass ceiling the arm is on: the finding is the
+     * bound, and a bare status comparison does not say it. */
+    auto check_refused = [&](const char* what, const Arm& a, bool refused) {
+        if ((a.rc == RAD_E_UNSUPPORTED) != refused)
+            fprintf(stderr, "    %s: the declare returned %s, and the ceiling this case pins is that"
+                            " it %s\n", what, rad_strerror(a.rc),
+                    refused ? "is refused at declare" : "declares");
+        CHECK_EQ((int) (a.rc == RAD_E_UNSUPPORTED), (int) refused);
+    };
+    auto check_mentions = [&](const char* what, const std::string& hay, const std::string& needle) {
+        if (hay.find(needle) == std::string::npos)
+            fprintf(stderr, "    %s: the note reads \"%s\" and never says \"%s\"\n",
+                    what, hay.c_str(), needle.c_str());
+        CHECK(std::string::npos != hay.find(needle));
+    };
+    auto check_no_note = [&](const char* what, const std::string& note) {
+        if (!note.empty())
+            fprintf(stderr, "    %s: yet the declare wrote a refusal note: \"%s\"\n", what,
+                    note.c_str());
+        CHECK_EQ(note.empty(), true);
+    };
+
+    const int spec = 3;                       /* q4_ctx's own window; only `> 0` matters */
+    const int64_t win = spec;
+
+    /* 1. Past the ceiling with a drafter: refused at declare, and the note says both numbers that
+     *    make the four -- the six columns a pass and the four passes they fill. */
+    const Arm over = arm(5, spec);
+    check_refused("--loop-passes 5 with a draft window is past the four-pass ceiling", over, true);
+    CHECK_EQ(over.note.empty(), false);
+    check_mentions("the refusal says how many state-index columns a pass costs", over.note,
+                   "columns a pass");
+    check_mentions("the refusal says the ceiling those columns make", over.note, "four passes");
+    check_mentions("the refusal names the depth it is refusing", over.note, "--loop-passes 5");
+    check_mentions("the refusal names the draft window it is refusing against", over.note,
+                   "--num-speculative-tokens " + std::to_string(win));
+    /* Refused at the head of the loop section, before the entry chain and before the drafter: a bad
+     * depth leaves no half-declared graph behind it, which is the whole point of doing it here. */
+    CHECK_EQ(over.entry, false);
+    CHECK_EQ(over.ws_rows, (int64_t) -1);
+    CHECK_EQ(over.draft, (int) RAD_DRAFT_NONE);
+
+    /* 2. Exactly on the ceiling, same window: this is the arm that makes the four a four. */
+    const Arm at = arm(4, spec);
+    check_refused("--loop-passes 4 with the same draft window is AT the four-pass ceiling and"
+                  " declares", at, false);
+    CHECK_EQ(at.rc, RAD_OK);
+    check_no_note("--loop-passes 4 with a draft window is inside the ceiling", at.note);
+    CHECK_EQ(at.draft, (int) RAD_DRAFT_SERIAL);    /* the window is live, not a number in a struct */
+    CHECK_EQ(at.entry, true);
+    CHECK_EQ(at.ws_rows, (int64_t) 3);             /* Q = passes - 1 conditioning rows */
+
+    /* 3. Past four with no drafter: the row is one anchor column a pass, so the 25-column bound
+     *    allows far more than four and the refusal must not fire. Same depth as arm 1, differing
+     *    only in the window, so the two together say it is the speculating row and not the depth. */
+    const Arm nospec = arm(5, 0);
+    check_refused("--loop-passes 5 with no draft window carries one state column a pass, so the"
+                  " four-pass ceiling does not apply", nospec, false);
+    CHECK_EQ(nospec.rc, RAD_OK);
+    check_no_note("--loop-passes 5 with no drafter is not over the speculating ceiling", nospec.note);
+    CHECK_EQ(nospec.draft, (int) RAD_DRAFT_NONE);
+    CHECK_EQ(nospec.entry, true);
+    CHECK_EQ(nospec.ws_rows, (int64_t) 4);
+
+    /* 4. And the configuration served today stays open. */
+    const Arm two = arm(2, spec);
+    check_refused("--loop-passes 2 with a draft window, the depth shipped today, stays open",
+                  two, false);
+    CHECK_EQ(two.rc, RAD_OK);
+    check_no_note("--loop-passes 2 with a draft window is inside the ceiling", two.note);
+    CHECK_EQ(two.draft, (int) RAD_DRAFT_SERIAL);
+    CHECK_EQ(two.entry, true);
+    CHECK_EQ(two.ws_rows, (int64_t) 1);
+
+    fprintf(stderr, "  loop pass ceiling: draft window %d, T = 5 -> %s; T = 4 -> %s;"
+                    " no drafter, T = 5 -> %s; T = 2 -> %s\n",
+            spec, rad_strerror(over.rc), rad_strerror(at.rc), rad_strerror(nospec.rc),
+            rad_strerror(two.rc));
+}
+
 /* The two independent derivations of the factor table, in one process. The fold in
  * core/loop/loop_adapter.cpp computes the fifteen buffers from `ckpt_final.*`: which layers are
  * delta-net and which attention from the tensor names, their K and N from the stored shapes, and
@@ -13516,6 +13650,197 @@ TEST(flashnext_a_looped_core_lints_no_more_than_the_trunk_does) {
         check_finding_keys(tag2, g, trunk_draft);
         CHECK_EQ(g.size(), trunk_draft.size());
     }
+}
+
+/* The looped entry pairs each conditioning gain with the stream the reference pairs it with, read
+ * off the issues a looped step produces.
+ *
+ * The reference's entry (`vllm_looped_qwen38/layers.py:153-161`, transcribed at
+ * `build/looped-ref/parity-harness.md`) reads one wide row in two halves and multiplies each half by
+ * a different factor: `ws_gs` = `gs_eff * norm_s` goes with the normalised *running* stream `ns`, and
+ * `wa_1mgs` = `1 - gs_eff`, with no norm gain, goes with the *anchor* -- raw, which is the anchor's
+ * normalised row times the anchor's own `row_rms`, because `rmsnorm_p` is weightless. That harness
+ * measured what one swap costs: relative L2 1.353 at the step and 1.864 through the int8 codes
+ * (arm (a) and arm (c), 5.084e-3) against the reference expression, on a chain that still generated
+ * fluent text. `loop_adapter_test.cpp` pins the fold that produces the two factors and prices the
+ * wiring, but nothing held the wiring itself. This case does: a looped `qwen4exp` declare at
+ * `--loop-passes 2` (so `Q = 1`: one entry a step), stepped on the fake device, with the entry's own
+ * operands read back.
+ *
+ * Which half is which is the refresh and the two norms' doing, so both are read first: the prelude
+ * writes both halves from the stream entering the core, every pass refreshes only `st[0:HC]`, and
+ * each half is normalised into the same half of `cat` -- so `cat[0:HC]` is `ns`, the running stream,
+ * and `cat[HC:2HC]` is `na`. That is the `[ns || na]` order the entry's rank-128 shrink contracts in
+ * one operand (`layers.py:159-160`), while the mixer's shrink reads `m_prev`, the running half alone
+ * (`layers.py:228-234`). Every operand below is reachable: the fake records each issue's operand list
+ * verbatim (tests/arch_fakes.h `rad_issue`), and a slice is `RadOperand::offset` and `::cols`
+ * (abi/rad_runtime.h:883-896), which is what the arch's `bcol`/`brows`/`brow_slice` fill. */
+TEST(flashnext_the_entry_pairs_each_gain_with_the_reference_stream) {
+    MetaKV mk = q4_small();
+    const RadModelMeta& meta = *mk.meta();
+    RadBuilder b;
+    b.encs = { { "draft_head", u2_head() } };
+    RadBuildCtx ctx = q4_ctx(0, 1);
+    RadLoopAdapter la = small_adapter(2);        /* --loop-passes 2 */
+    ctx.loop_adapter = &la;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &ctx), RAD_OK);
+    ctx.loop_adapter = nullptr;
+
+    const int st_h = buf_named(b, "loopwk.st"),  cat_h = buf_named(b, "loopwk.cat");
+    const int gs_h = buf_named(b, "loop.ws_gs"), ga_h = buf_named(b, "loop.wa_1mgs");
+    const int ea_h = buf_named(b, "loop.entry_a"), ma_h = buf_named(b, "loop.mix_a");
+    REQUIRE(st_h && cat_h && gs_h && ga_h && ea_h && ma_h);
+    /* HC, the width of one half, from the declaration rather than a constant: the wide row is two
+     * halves wide and one conditioning row is one half wide. Q, the passes after the trunk's, is the
+     * number of conditioning rows the factor pool carries. */
+    REQUIRE_EQ((int) b.bufs[st_h - 1].d.rank, 2);
+    const int64_t HC = b.bufs[st_h - 1].d.shape[1] / 2;
+    REQUIRE(HC > 0);
+    REQUIRE_EQ(b.bufs[cat_h - 1].d.shape[1], 2 * HC);
+    REQUIRE_EQ(b.bufs[gs_h - 1].d.shape[1], HC);
+    REQUIRE_EQ(b.bufs[ga_h - 1].d.shape[1], HC);
+    const int64_t Q = b.bufs[gs_h - 1].d.shape[0];
+    REQUIRE_EQ(Q, (int64_t) la.num_passes - 1);
+    REQUIRE(Q >= 1);
+
+    const auto k = kit(b, { 1, 1 }, {});
+    const auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+    REQUIRE(steps_ok(v));
+    const RadCtx& c = *v[0];
+    const int64_t T = k->b.n_tok;
+    REQUIRE(T > 0);
+
+    /* One issue's operand on a buffer, as the slice it says: `name@offset+cols`, with `+all` for an
+     * operand left at the declared extent (`cols` 0). The pairing under test *is* that slice, so a
+     * crossed pair reads as the wrong half of one row instead of an unexplained integer. */
+    auto op_on = [&](const RecIssue& is, int h) -> const RadOperand* {
+        for (const RadOperand& o : is.opd)
+            if (o.kind == RAD_OPK_BUF && o.handle == (uint32_t) h) return &o;
+        return nullptr;
+    };
+    auto slice_on = [&](const RecIssue& is, int h) -> std::string {
+        const RadOperand* o = op_on(is, h);
+        if (!o) return std::string("<nothing on ") + b.bufs[h - 1].name + ">";
+        return b.bufs[h - 1].name + "@" + std::to_string((long long) o->offset) + "+" +
+               (o->cols ? std::to_string((long long) o->cols) : std::string("all"));
+    };
+    auto n_on = [&](const RecIssue& is, int h) {
+        int n = 0;
+        for (const RadOperand& o : is.opd)
+            if (o.kind == RAD_OPK_BUF && o.handle == (uint32_t) h) ++n;
+        return n;
+    };
+    /* The label is in the failure line: which gain sat on which stream is the finding, and two
+     * integers compared do not say it. */
+    auto check_pairing = [&](const char* what, const std::string& got, const std::string& want) {
+        if (got != want)
+            fprintf(stderr, "    %s: the step issues %s, the reference pairs it with %s\n",
+                    what, got.c_str(), want.c_str());
+        CHECK_EQ(got, want);
+    };
+
+    const std::string hw = std::to_string((long long) HC);
+    const std::string st_run = "loopwk.st@0+" + hw,     st_anc = "loopwk.st@" + hw + "+" + hw;
+    const std::string cat_run = "loopwk.cat@0+" + hw,   cat_anc = "loopwk.cat@" + hw + "+" + hw;
+    const std::string cat_all = "loopwk.cat@0+all";
+
+    /* Which half is which: the prelude's two copies fill both halves with the entering stream and
+     * every pass refreshes the first from the stream as it stands, so the second is still the anchor
+     * and the first is the running stream the mixer calls `m_prev`. */
+    std::string copies, want_copies = st_run + " | " + st_anc;
+    for (const RecIssue* is : issues_of(b, c, "mul"))
+        if (n_on(*is, st_h)) copies += (copies.empty() ? "" : " | ") + slice_on(*is, st_h);
+    for (int64_t p = 0; p < Q; ++p) want_copies += " | " + st_run;
+    check_pairing("the prelude fills both halves and each pass refreshes only the running one,"
+                  " so st[0:HC] is the stream as it stands and st[HC:2HC] is the anchor",
+                  copies, want_copies);
+
+    /* Each half normalised into the half of `cat` the reference names it by: `ns` first, `na`
+     * second, which is the `[ns || na]` order of `cat = concat(ns, na)`. */
+    std::map<std::string, std::string> normed;
+    for (const RecIssue* is : issues_of(b, c, "rmsnorm_p"))
+        if (n_on(*is, st_h)) normed[slice_on(*is, st_h)] = slice_on(*is, cat_h);
+    check_pairing("the norm of the running stream (sf -> ns) writes the first half of cat",
+                  normed[st_run], cat_run);
+    check_pairing("the norm of the anchor (af -> na) writes the second half of cat",
+                  normed[st_anc], cat_anc);
+
+    /* 1. `s_hat` is `norm_s(sf)` rescaled to the ANCHOR's magnitude, and the same scale is what
+     *    turns `cat[HC:2HC]` back into the raw `af` the blend's base term needs: `row_rms` reads the
+     *    anchor half. It is the entry chain's own op -- no other block in this model declares one. */
+    std::vector<const RecIssue*> rms;
+    for (const RecIssue* is : issues_of(b, c, "row_rms")) if (n_on(*is, st_h)) rms.push_back(is);
+    REQUIRE_EQ(rms.size(), (size_t) Q);
+    check_pairing("the entry's row_rms (the anchor's rms, which scales s_hat and recovers the raw af)"
+                  " reads the anchor half", slice_on(*rms[0], st_h), st_anc);
+
+    /* 2 and 3. The two muls of the blend, each with the half the reference multiplies its factor by.
+     * `gs` and `gn` then go to a commutative `add`, so which of the two products is called first
+     * means nothing; which operand each gain was multiplied into is everything. */
+    std::vector<const RecIssue*> gs, ga;
+    for (const RecIssue* is : issues_of(b, c, "mul")) {
+        if (n_on(*is, gs_h)) gs.push_back(is);
+        if (n_on(*is, ga_h)) ga.push_back(is);
+    }
+    REQUIRE_EQ(gs.size(), (size_t) Q);
+    REQUIRE_EQ(ga.size(), (size_t) Q);
+    check_pairing("the mul that reads factor loop.ws_gs (gs_eff * norm_s) reads the running half",
+                  slice_on(*gs[0], cat_h), cat_run);
+    check_pairing("the mul that reads factor loop.wa_1mgs (1 - gs_eff, no norm gain) reads the"
+                  " anchor half", slice_on(*ga[0], cat_h), cat_anc);
+    for (const RecIssue* is : gs) {
+        const RadOperand* cin = op_on(*is, cat_h), *fin = op_on(*is, gs_h);
+        REQUIRE(cin != nullptr);
+        REQUIRE(fin != nullptr);
+        CHECK_EQ(n_on(*is, cat_h), 1);           /* one operand, the half, not the row */
+        CHECK_EQ(cin->rows, T);                  /* this step's rows, not the arena's */
+        CHECK_EQ(fin->rows, (int64_t) 1);        /* this pass's conditioning row alone */
+    }
+    for (const RecIssue* is : ga) {
+        const RadOperand* cin = op_on(*is, cat_h), *fin = op_on(*is, ga_h);
+        REQUIRE(cin != nullptr);
+        REQUIRE(fin != nullptr);
+        CHECK_EQ(n_on(*is, cat_h), 1);
+        CHECK_EQ(cin->rows, T);
+        CHECK_EQ(fin->rows, (int64_t) 1);
+    }
+
+    /* 4. The entry's rank-128 patch contracts `cat` in one operand spanning both halves, which is
+     *    the reason `loop.entry_a` is stored [rank][2 * HC]; the mixer's contracts `m_prev`, the
+     *    running half alone. The declared `K` of each is read beside the span, so a slice and a `K`
+     *    that disagree cannot pass by both halves moving. */
+    std::vector<const RecIssue*> e_sh, m_sh;
+    for (const RecIssue* is : issues_of(b, c, "lora_shrink")) {
+        if (n_on(*is, ea_h)) e_sh.push_back(is);
+        else if (n_on(*is, ma_h)) m_sh.push_back(is);
+    }
+    REQUIRE_EQ(e_sh.size(), (size_t) Q);
+    REQUIRE_EQ(m_sh.size(), (size_t) (la.core_len * Q));   /* one mixer per core layer per pass */
+    for (const RecIssue* is : e_sh) {
+        const RadOperand* cin = op_on(*is, cat_h);
+        REQUIRE(cin != nullptr);
+        CHECK_EQ(n_on(*is, cat_h), 1);           /* all of it in one operand, not two halves */
+        CHECK_EQ(cin->rows, T);
+        CHECK_EQ(pint(b.op_of(is->op), "K"), (long long) (2 * HC));
+        check_pairing("the entry's rank-128 shrink contracts [ns || na] as one operand of cat",
+                      slice_on(*is, cat_h), cat_all);
+    }
+    for (const RecIssue* is : m_sh) {
+        const RadOperand* cin = op_on(*is, cat_h);
+        REQUIRE(cin != nullptr);
+        CHECK_EQ(n_on(*is, cat_h), 1);
+        CHECK_EQ(cin->rows, T);
+        CHECK_EQ(pint(b.op_of(is->op), "K"), (long long) HC);
+        check_pairing("a mixer's shrink reads m_prev, the running half of cat alone",
+                      slice_on(*is, cat_h), cat_run);
+    }
+
+    fprintf(stderr, "  entry pairing, looped at --loop-passes %d (HC %lld, %lld pass after the"
+                    " trunk): row_rms %s; ws_gs x %s; wa_1mgs x %s; entry shrink %s;"
+                    " %zu mixer shrinks x %s\n",
+            la.num_passes, (long long) HC, (long long) Q, slice_on(*rms[0], st_h).c_str(),
+            slice_on(*gs[0], cat_h).c_str(), slice_on(*ga[0], cat_h).c_str(),
+            slice_on(*e_sh[0], cat_h).c_str(), m_sh.size(), slice_on(*m_sh[0], cat_h).c_str());
 }
 
 /* A pass's page list is its own. The trunk's selection names pages of the trunk's cache, which an

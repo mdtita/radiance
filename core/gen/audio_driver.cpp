@@ -177,8 +177,12 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
             sg.g = (int32_t)g;
             sg.width = std::max<int64_t>(1, kv->state_index_width((int32_t)g));
             if (sg.width > kMaxStateWidth) {
-                RAD_ERR("audio generator: KV group %zu asks for %lld state slots a sequence; the "
-                        "driver stages at most %lld", g, (long long)sg.width,
+                RAD_ERR("audio generator: KV group %zu asks for %lld state slots a sequence, and "
+                        "the driver stages at most %lld: a generator runs no drafter, so its row is "
+                        "one column per pass of a looped core (the flag caps that at %lld passes), "
+                        "and a row of six columns a pass is a looped core run with a speculative "
+                        "window, which this driver cannot serve",
+                        g, (long long)sg.width, (long long)kMaxStateWidth,
                         (long long)kMaxStateWidth);
                 return RAD_E_UNSUPPORTED;
             }

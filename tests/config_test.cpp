@@ -1864,24 +1864,32 @@ TEST(spec_ngram_sets_the_window_and_refuses_another) {
     CHECK_EQ(g.n_spec, -1);              /* the range alone changes no window */
 }
 
-/* More than one pass through the looped core and a speculative window are not served together yet
- * (Q-5b): a pass is a whole forward of the core, and the verify row of a window has no pass to
- * belong to. One pass is the plain run, so the trunk's own window stays; and `auto` is not a window
- * the line asked for -- it resolves once the container is open, which is where that pairing is
- * refused, so the parse lets it through. */
-TEST(loop_passes_above_one_refuse_a_speculative_window_the_line_named) {
-    {
-        LogGuard lg;
-        const std::string log = stderr_of([&] {
-            return parse_fresh({ "--loop-adapter", "/m/loop", "--loop-passes", "2",
-                                 "--num-speculative-tokens", "5" });
-        });
-        CHECK(has(log, "--loop-passes"));
-        CHECK(has(log, "--num-speculative-tokens"));
-        CHECK(has(log, "speculative decoding is not yet supported"));
-    }
-    CHECK_EQ(parse_fresh({ "--loop-adapter", "/m/loop", "--loop-passes", "8",
-                           "--num-speculative-tokens", "1" }), RAD_E_INVAL);
+/* More than one pass through the looped core and a speculative window are served together: each
+ * pass keeps its own committed state and its own replay-factor block, named by its own columns of
+ * the state row (KVGroupPlan::state_copies, KVManager::state_index_row), so the parse carries both
+ * numbers and plans nothing. What is still refused is the pairing this pair cannot serve -- a tree
+ * drafter -- and that is a bring-up decision, because only the container says whether the drafter
+ * is a tree. `auto` remains a window the line did not name: it resolves once the container is open. */
+TEST(loop_passes_above_one_carry_a_speculative_window_the_line_named) {
+    Config both;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "2",
+                     "--num-speculative-tokens", "5" }, &both), RAD_OK);
+    CHECK_EQ(both.loop_passes, 2);
+    CHECK_EQ(both.n_spec, 5);
+    Config deep;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "8",
+                     "--num-speculative-tokens", "1" }, &deep), RAD_OK);
+    CHECK_EQ(deep.loop_passes, 8);
+    CHECK_EQ(deep.n_spec, 1);
+    /* Each flag keeps its own bound and nothing else: the depth is bounded here, the window is
+     * bounded at bring-up against the drafter and the conv window, and the pair is not a bound. */
+    CHECK_EQ(parse_fresh({ "--loop-adapter", "/m/loop", "--loop-passes", "9",
+                           "--num-speculative-tokens", "5" }), RAD_E_INVAL);
+    Config wide;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "2",
+                     "--num-speculative-tokens", "64" }, &wide), RAD_OK);
+    CHECK_EQ(wide.n_spec, 64);
+    /* One pass, and no window, are the two runs that were already served. */
     Config one;
     CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "1",
                      "--num-speculative-tokens", "5" }, &one), RAD_OK);
@@ -1890,13 +1898,15 @@ TEST(loop_passes_above_one_refuse_a_speculative_window_the_line_named) {
     CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3",
                      "--num-speculative-tokens", "0" }, &off), RAD_OK);
     CHECK_EQ(off.n_spec, 0);
-    Config deep;
-    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3" }, &deep), RAD_OK);
-    CHECK_EQ(deep.n_spec, -1);           /* unsaid, so unsaid here too */
+    Config unsaid;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3" }, &unsaid), RAD_OK);
+    CHECK_EQ(unsaid.n_spec, -1);         /* unsaid, so unsaid here too */
     Config auto_spec;
     CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3",
                      "--num-speculative-tokens", "auto" }, &auto_spec), RAD_OK);
     CHECK_EQ(auto_spec.n_spec, -1);
+    /* A loop depth without the adapter it would run is still refused, window or no window. */
+    CHECK_EQ(parse_fresh({ "--loop-passes", "2", "--num-speculative-tokens", "5" }), RAD_E_INVAL);
 }
 
 /* --gpu-headroom is an alias for --gpu-headroom-mib; both set the same field. */

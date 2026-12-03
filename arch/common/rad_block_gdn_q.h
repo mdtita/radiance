@@ -67,6 +67,12 @@ struct GdnQ {
         int64_t n_head_k_all = 0, n_head_v_all = 0;
         bool    uneven() const { return k_first >= 0; }
 
+        /* The depth of a looped core (--loop-adapter, --loop-passes): the number of windows the
+         * state and conv rows are divided into, so a pass's own window is `pitch / loop_passes`
+         * columns in. 0 or 1 for a build that runs the core once, where every layer reads the
+         * window every build has. */
+        int64_t loop_passes = 0;
+
         /* The loop adapter's patches on the projections this block owns, its entries in this order:
          * linear_attn.in_proj_a, .in_proj_b, .in_proj_qkv, .in_proj_z, .linear_attn.out_proj. One
          * entry per run of columns this rank holds, so [q|k|v] -- three head groups, sharded
@@ -587,18 +593,26 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * for it (RadKVGroupBatch). Passed through unread. */
     const int64_t st_w = st && st->state_index_pitch > 0 ? st->state_index_pitch : 1;
     const int32_t* cv_idx0 = cv ? cv->state_index : nullptr;
+    const int64_t cv_w = cv && cv->state_index_pitch > 0 ? cv->state_index_pitch : 1;
 
     /* The loop adapter gives every pass of the looped core its own window in both caches, so a pass
      * reads back what it wrote and the next pass starts from the base window again. A window is a
-     * COLUMN of each sequence's slot, so it is an offset into `state_index`'s own row, and the
-     * group's `state_index_pitch` is how many columns a sequence has: the plugin sizes both groups
-     * at one per pass. Pass -1 and pass 0 read column 0, the window every build has always used. */
-    const int64_t cv_w = cv && cv->state_index_pitch > 0 ? cv->state_index_pitch : 1;
+     * run of COLUMNS of each sequence's slot, so it is an offset into `state_index`'s own row, and
+     * the group's `state_index_pitch` is how many columns a sequence has. The row is laid out
+     * `[pass][slot][columns]` (KVManager::state_index_row), so a pass's window is
+     * `pitch / loop_passes` columns wide: one column for a conv window, six for a speculating
+     * linear group (its state and its replay factors, each named three times) and one for a linear
+     * group that does not. Dividing the pitch the manager published -- rather than assuming one
+     * column -- is what keeps a looped build and a speculating one from disagreeing. Pass -1 and
+     * pass 0 read the window every build has always used. */
+    const int64_t lp = cfg.loop_passes > 1 ? cfg.loop_passes : 1;
+    const int64_t st_step = st_w / lp, cv_step = cv_w / lp;
     /* Only the core's extra passes have a window of their own: pass 0 and anything outside the core
      * (-1, a coda layer, run once) read and write window 0, the one every build has. */
-    const int64_t win = pass > 0 ? (int64_t)pass : 0;
-    const int32_t* st_idx = st_idx0 ? st_idx0 + win : nullptr;
-    const int32_t* cv_idx = cv_idx0 ? cv_idx0 + win : nullptr;
+    const int64_t passn = pass > 0 ? (int64_t)pass : 0;
+    const int64_t st_win = passn * st_step, cv_win = passn * cv_step;
+    const int32_t* st_idx = st_idx0 ? st_idx0 + st_win : nullptr;
+    const int32_t* cv_idx = cv_idx0 ? cv_idx0 + cv_win : nullptr;
     /* The convolution kernel walks its index operand by the operand's own stride
      * (libr4d/r4d_gdn_conv_w4_h128_bf16.hip:567 takes any rank at all and :601 hands the device
      * `cidx->stride[0]`; the fused decode form of the same kernel, libr4d/
@@ -609,7 +623,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * emitted: nothing about a build that asked for no loop adapter, or about the core's first pass,
      * may differ by so much as an operand's rank, so the pitched form is only reached when a column
      * other than the first is being addressed. */
-    const bool cv_flat = win == 0 && cv_w == 1;
+    const bool cv_flat = cv_win == 0 && cv_w == 1;
     const auto cv_i = [&](const int32_t* idx, int64_t rows) {
         return cv_flat ? praw(idx, RAD_I32, rows) : praw2(idx, RAD_I32, rows, cv_w);
     };

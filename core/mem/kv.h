@@ -148,32 +148,50 @@ struct KVGroupPlan {
      * (TierExec::slot_layout). The pool is carved as for any group. */
     bool        replicated = false;
     int64_t     n_states = 0;          /* LINEAR/CONV: n_seq_states * state_copies */
-    /* Physical slots per logical state: 1, or more. Two unrelated layouts live here and
-     * `state_passes` says which one this group is in.
+    /* Physical slots per logical state: 1, or more. Two independent reasons make a group hold
+     * more than one, and a group can be in both at once, so the count is their product:
      *
-     * Speculation (state_passes 0): two copies. A verify runs 1 + n_spec tokens through the
-     * recurrence before acceptance is known; libr4d keeps the committed state in copy 0 and the
-     * per-token replay factors in copy 1, and folds the accepted prefix in at the next step. The
-     * factors (a few hundred floats a head, against a 128x128 state) fit in one slot, so the pool
-     * grows 2x rather than (1 + n_spec)x. Copy k of logical slot s is physical slot
-     * s + k * n_seq_states.
+     *   copies = passes * (sidx_triple == 3 ? 2 : 1)
      *
-     * A looped core (state_passes the pass count): one copy per pass, each a whole committed
-     * state of its own, because pass p keeps its own recurrent stream across tokens and must
-     * read and write column p of the state_index row while column 0 stays pass 0's alone. A conv group
-     * takes the same layout -- one window per pass -- and its entries extent stays one window's,
-     * since the kernels read that extent as the step's query rows. Config refuses --loop-passes
-     * above 1 together with speculation, so a group is never in both layouts at once. */
+     * A looped core (`state_passes` the pass count): one state per pass, because pass p keeps
+     * its own recurrent stream across tokens and must read and write a window of the
+     * state_index row of its own while pass 0's stays its alone. A conv group takes the same
+     * layout -- one window per pass -- and its entries extent stays one window's, since the
+     * kernels read that extent as the step's query rows.
+     *
+     * Speculation (`sidx_triple` 3): two slots per pass, the pass's committed state and its
+     * replay-factor block. A verify runs 1 + n_spec tokens through the recurrence before
+     * acceptance is known; libr4d's anchor form keeps the committed state in one slot and the
+     * per-token replay factors in the other and folds the accepted prefix in at the next step.
+     * The factors (a few hundred floats a head, against a 128x128 state) fit in one slot, so a
+     * speculating core grows 2x per pass rather than (1 + n_spec)x. Copy k of logical slot s is
+     * physical slot s + k * n_seq_states, with k counting passes outer, slot inner: pass p's
+     * state is copy 2p and its factor block copy 2p + 1.
+     *
+     * The state_index row is laid out to match, `[pass][slot][3 columns]`: a pass reads six
+     * consecutive columns, the first three naming its own state and the last three its own
+     * factor block (see KVManager::state_index_row). Without speculation a pass has one slot and
+     * one column. */
     int64_t     state_copies = 1;
-    /* The copies above are the loop's per-pass streams, and this is the pass count they cover:
-     * 0 for the speculation form and for a build that runs the core once. */
+    /* The pass count the copies above cover: 0 for a build that runs the core once, so a group
+     * with a single stream per sequence reports 0 whether or not it speculates. */
     int64_t     state_passes = 0;
+    /* Columns a speculating kernel names one slot with: 3 for the anchor form, 1 otherwise.
+     * 3 only for a LINEAR group -- a conv window holds the rejected tokens as entries and needs
+     * no factor block -- so this is also the flag saying a pass owns two slots, not one. */
+    int64_t     sidx_triple = 0;
     int64_t n_seq_states() const { return state_copies > 0 ? n_states / state_copies : n_states; }
-    /* Copies a checkpoint carries. A looped core's copies are each pass's committed state, so a
-     * snapshot needs all of them to resume; a speculating build's copy 1 is replay scratch for
-     * tokens the step never accepted, which a resumed sequence must start clean, so its snapshot
-     * carries copy 0 alone. */
-    int64_t ckpt_copies() const { return state_passes > 1 ? state_copies : 1; }
+    /* Copies a checkpoint carries: one per pass, never more. A pass's committed state is what a
+     * resume needs; its factor block is replay scratch for tokens the step never accepted, which
+     * a resumed sequence must start clean, so the stride below skips it out of the blob. */
+    int64_t ckpt_copies() const { return state_passes > 1 ? state_passes : 1; }
+    /* Physical copies a checkpoint's walk steps over to reach the next pass: 2 under
+     * speculation (state, factor, state, factor...), 1 otherwise. With `ckpt_copies()` this is
+     * the whole blob: copy k of a group sits at slot + k * ckpt_slot_stride() * n_seq_states(). */
+    int64_t ckpt_slot_stride() const {
+        const int64_t passes = state_passes > 1 ? state_passes : 1;
+        return passes > 0 ? state_copies / passes : state_copies;
+    }
     int64_t     pool_offset = 0;
     int64_t     pool_bytes = 0;
     void*       base = nullptr;

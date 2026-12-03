@@ -253,8 +253,12 @@ inline int GdnBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
      * recurrent update has two contracts: per_candidate writes one full state per candidate token
      * (1 + n_spec slots); anchor keeps one committed state per sequence and replays the accepted
      * prefix from a scratch slot (two slots at any depth). `o` is the same, `state` differs. It
-     * matches KVGroupPlan::state_copies (2 when speculating, else 1), and lets a reference decline
-     * the form it lacks and the kernel refuse a pool sized for the other. */
+     * matches KVGroupPlan::state_copies (one state a pass, times the replay-factor block when
+     * speculating: 2 when speculating and looping once, 2 * passes for a looped and speculating
+     * build, else the pass count), and lets a reference decline the form it lacks and the kernel
+     * refuse a pool sized for the other. This block has no per-pass window: a looped core is a
+     * qwen4exp feature and its delta net is GdnQ, which reads the row's pitch and picks its own
+     * pass's columns. */
     op_recur = rw(b, RAD_OP(b, "gdn_recurrent_update",
                       RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
                                  RAD_INT("head_v", cfg.head_v),
