@@ -8,6 +8,11 @@
  * here with the qwen4exp TP2 geometry, alongside the two kernel bounds a pass count has to stay
  * inside and the two ways the reservation is already order-independent.
  *
+ * The `T=3 arm` section runs the identical arithmetic at `--loop-passes 3`, the next depth the
+ * declare-time ceiling accepts (arch/qwen4exp_fp8/qwen4exp_fp8.cpp:901-908): six copies, an
+ * 18-column row inside the 25-column bound, the same 10-entry conv window, two dense-read pass
+ * caches, and the +2.93 GiB a card over one pass (build/looped-ref/loop-passes-3.md).
+ *
  * mem_test.cpp owns the allocation, checkpoint round trip and tier behaviour; this file owns the
  * arithmetic of the reservation, which is what the expert-residency planner reads. It is a separate
  * binary so the two agents' edits cannot collide.
@@ -37,12 +42,16 @@ using namespace rad;
  * so plan_ keeps position 0 for it and a real group never lands there. */
 enum : int32_t {
     G_NULL = 0, G_ATTN = 1, G_STATE = 2, G_CONV = 3, G_TAIL = 4,
-    G_PLE_TOK = 5, G_PLE_CONV = 6, G_BKEY = 7, G_PASS = 8
+    G_PLE_TOK = 5, G_PLE_CONV = 6, G_BKEY = 7, G_PASS = 8, G_PASS2 = 9
 };
 
 static const int64_t kMaxSeqs = 3;
 static const int64_t kMaxCtx  = 262144;
 static const int     kPasses  = 2;
+/* The arm Part 4 validates: a third pass through the looped core, same served draft window. The
+ * declare-time ceiling (`arch/qwen4exp_fp8/qwen4exp_fp8.cpp:901-908`) accepts it, and every number
+ * of the T=2 table above has a T=3 twin pinned in `the T=3 section` below. */
+static const int     kT3      = 3;
 /* --num-speculative-tokens 5 with --draft-suffix on: the engine rewrites n_spec to the resolved
  * verify window, so this is 7, not 5 (core/engine_bringup.cpp). */
 static const int     kNSpec   = 7;
@@ -55,6 +64,13 @@ static Config served() {
     c.loop_passes = kPasses;
     c.checkpoint_slots = 0;          /* the plan is pool-free; the store is the engine's */
     c.prefix_cache = true;
+    return c;
+}
+
+/* The same served geometry at `--loop-passes 3`: nothing but the depth changes. */
+static Config three() {
+    Config c = served();
+    c.loop_passes = kT3;
     return c;
 }
 
@@ -76,8 +92,10 @@ static KVGroupInfo group(int kind, uint32_t dtype, int64_t n_head_kv, int64_t he
     return k;
 }
 
-/* The plugin declares a cache per extra pass, so `kv_attn_p1` exists only above one pass
- * (arch/qwen4exp_fp8/qwen4exp_fp8.cpp:2117, `p` in 1..loop_passes-1). */
+/* The plugin declares one dense-read cache per EXTRA pass -- `Q = loop_passes - 1`, handles
+ * `kv_attn_p1 .. kv_attn_pQ` in that order (arch/qwen4exp_fp8/qwen4exp_fp8.cpp:2109-2117,
+ * `m.kv_pass.assign(num_passes - 1)` then `p` in 1..num_passes-1) -- so at T=2 there is exactly one
+ * (handle 8) and at T=3 there are two (handles 8 and 9). Below one pass there is none. */
 static std::vector<KVGroupInfo> groups_for(int passes) {
     std::vector<KVGroupInfo> g;
     g.push_back(KVGroupInfo{});                                          /* the null group */
@@ -88,10 +106,10 @@ static std::vector<KVGroupInfo> groups_for(int passes) {
     g.push_back(group(RAD_KV_CONV,   RAD_BF16,  1,   2,  1, 0, 3));      /* kv_ple_tok   */
     g.push_back(group(RAD_KV_CONV,   RAD_BF16, 40, 256,  1, 0, 10));     /* kv_ple_conv  */
     g.push_back(group(RAD_KV_FULL,   RAD_I6R,  1,  40, 13, 4));          /* kv_qsa_bkey  */
-    if (passes > 1) {
-        KVGroupInfo p = group(RAD_KV_FULL, RAD_I6R, 1, 256, 4, 4);       /* kv_attn_p1   */
-        p.dense_read = true;
-        g.push_back(p);
+    for (int p = 1; p < passes; ++p) {
+        KVGroupInfo c = group(RAD_KV_FULL, RAD_I6R, 1, 256, 4, 4);       /* kv_attn_p%d */
+        c.dense_read = true;
+        g.push_back(c);
     }
     return g;
 }
@@ -374,6 +392,205 @@ TEST(the_fixed_floor_the_ceiling_and_the_blob_ignore_the_declaration_order) {
     CHECK_EQ(a.ceiling(kMaxCtx), b.ceiling(kMaxCtx));
     CHECK_EQ(a.checkpoint_bytes(), b.checkpoint_bytes());
     CHECK_EQ(a.ckpt_stage_bytes(), b.ckpt_stage_bytes());
+}
+
+/* ------------------------------------------------------------------ the T=3 arm */
+
+/* `--loop-passes 3 --num-speculative-tokens 5` on the same served geometry. The declare-time
+ * refusal (arch/qwen4exp_fp8/qwen4exp_fp8.cpp:901-908) stops a speculating core at four passes, so
+ * three is inside it and every case below is the host-only sizing that GPU window will run: no
+ * device, no numerics, only the three counters and the two kernel bounds. */
+
+TEST(a_three_pass_speculating_linear_group_carries_six_copies) {
+    KVManager kv;
+    CHECK_EQ(kv.plan_groups(groups_for(kT3), three()), RAD_OK);   /* the depth the flag's 1..8 band takes */
+    const KVGroupPlan& p = *kv.plan(G_STATE);
+
+    /* copies = passes * (sidx_triple == 3 ? 2 : 1) = 3 * 2 = 6 (core/mem/kv.h:154-175). */
+    CHECK_EQ(p.state_passes, (int64_t)kT3);
+    CHECK_EQ(p.sidx_triple, (int64_t)3);
+    CHECK_EQ(p.state_copies, (int64_t)kT3 * 2);
+    CHECK_EQ(p.state_copies, (int64_t)6);
+    CHECK_EQ(p.n_seq_states(), kMaxSeqs);                         /* still one logical state a sequence */
+    CHECK_EQ(p.n_states, kMaxSeqs * kT3 * 2);                     /* 18 physical slots a rank */
+    CHECK_EQ(p.bytes_per_state, 56623104LL);                      /* 54.00 MiB, unchanged by the depth */
+
+    /* Copy k counts passes outer, slot inner: pass p's committed state is 2p, its factor block
+     * 2p + 1, so three passes own copies 0..5 and the group holds six whole state slots. */
+    CHECK_EQ(p.n_seq_states() * p.state_passes * p.bytes_per_state, 509607936LL);   /* 486.00 MiB of state */
+    CHECK_EQ(align4096(p.bytes_per_state * p.n_states), 1019215872LL);              /* 972.00 MiB a rank */
+
+    /* And the same group at one pass is still two copies, so the loop's whole delta here is the
+     * four extra copies: +648.00 MiB a rank against --loop-passes 1. */
+    KVManager one;
+    Config c = served();
+    c.loop_passes = 1;
+    CHECK_EQ(one.plan_groups(groups_for(1), c), RAD_OK);
+    CHECK_EQ(one.plan(G_STATE)->state_copies, (int64_t)2);
+    CHECK_EQ(align4096(p.bytes_per_state * p.n_states)
+                 - align4096(one.plan(G_STATE)->bytes_per_state * one.plan(G_STATE)->n_states),
+             679477248LL);                                         /* 648.00 MiB */
+}
+
+TEST(the_three_pass_state_index_row_is_eighteen_columns_inside_the_ceiling) {
+    KVManager kv;
+    CHECK_EQ(kv.plan_groups(groups_for(kT3), three()), RAD_OK);
+    const KVGroupPlan& p = *kv.plan(G_STATE);
+    const int64_t w = kv.state_index_width(G_STATE);
+
+    /* slots_per_pass comes from the plan, not from a guess: state_copies / state_passes = 6 / 3. */
+    const int64_t spp = p.state_copies / p.state_passes;
+    CHECK_EQ(spp, (int64_t)2);
+    /* width = passes * slots_per_pass * columns_per_slot = 3 * 2 * 3 = 18 (core/mem/kv.cpp:2103). */
+    CHECK_EQ(w, (int64_t)kT3 * spp * p.sidx_triple);
+    CHECK_EQ(w, (int64_t)18);
+    CHECK_EQ(w / p.sidx_triple, p.state_copies);                  /* 6 copies, three columns each */
+
+    /* The kernel bound the arch refusal is built on: sidx_stride * RU_FSTR <= st_head with
+     * RU_FSTR = 4*128 + 128 + 8 = 648 and st_head = 128*128 = 16384
+     * (libhalo/halo_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:999-1000, libr4d twin :143),
+     * so the row may hold st_head / RU_FSTR = 25 columns. 18 fits; the depth that would not is the
+     * one the refusal already names. */
+    const int64_t kRuFstr = 4 * 128 + 128 + 8, kStHead = 128 * 128, kRuTmax = 16;
+    CHECK_EQ(kRuFstr, (int64_t)648);
+    CHECK_EQ(kStHead / kRuFstr, (int64_t)25);
+    CHECK(w <= kStHead / kRuFstr);                                /* 18 <= 25: the declare accepts it */
+    CHECK(!(6 * (int64_t)(kT3 + 2) <= kStHead / kRuFstr));        /* T=5's 30 columns stay refused */
+
+    /* The second bound binds the staged instantiation, not this row: `indices_stride <= RU_TMAX`
+     * = 16 (halo :147/:923). 18 > 16, so T=3 takes the general path -- correct, slower than T=2's
+     * staged one, and the latency number the GPU window has to price. */
+    CHECK_EQ(kRuTmax, (int64_t)16);
+    CHECK(!(w <= kRuTmax));                                       /* 18 > 16: off the staged path */
+    CHECK((int64_t)kPasses * spp * p.sidx_triple <= kRuTmax);     /* 12 <= 16: T=2 keeps it */
+
+    /* The row names copies 0..5 in order -- `[pass][slot][3 columns]`, pass outer, slot inner --
+     * and with no pool bound every column is the -1 pad a kernel tests for. */
+    int32_t row[24];
+    CHECK_EQ(kv.state_index_row(7, G_STATE, row, 24), (int)w);
+    for (int64_t j = 0; j < w; ++j) CHECK_EQ(row[j], (int32_t)-1);
+    CHECK(w >= 6 * p.state_passes);                               /* six columns a pass, all three passes */
+
+    /* A conv group's row is one column a pass at any depth: sidx_triple stays 1. */
+    CHECK_EQ(kv.state_index_width(G_CONV), (int64_t)kT3);
+}
+
+TEST(the_three_pass_conv_window_is_still_ten_entries_wide) {
+    KVManager kv;
+    CHECK_EQ(kv.plan_groups(groups_for(kT3), three()), RAD_OK);
+    const KVGroupPlan& p = *kv.plan(G_CONV);
+
+    /* conv_slots = conv_width - 1 + n_spec = 4 - 1 + 7 = 10 (core/rad_core.h:326-328): a function
+     * of the declaration and the resolved window only, so the pass count moves n_states and never
+     * this extent -- the kernel reads entries - (conv_width - 2) = 8 query rows, which is 1 + n_spec. */
+    CHECK_EQ(p.conv_slots, 4 - 1 + kNSpec);
+    CHECK_EQ(p.conv_slots, (int64_t)10);
+    CHECK(p.conv_slots - (4 - 2) == 1 + kNSpec);
+    CHECK_EQ(p.bytes_per_state, 3686400LL);                       /* 3.5156 MiB a window */
+
+    /* One window a pass, three passes: 9 slots, 31.64 MiB. */
+    CHECK_EQ(p.sidx_triple, (int64_t)1);
+    CHECK_EQ(p.state_copies, (int64_t)kT3);
+    CHECK_EQ(p.n_states, kMaxSeqs * kT3);                         /* 9 */
+    CHECK_EQ(align4096(p.bytes_per_state * p.n_states), 33177600LL);
+
+    /* The two other conv groups take the same three copies: 9 x 36 B and 9 x 327,680 B. */
+    CHECK_EQ(kv.plan(G_PLE_TOK)->conv_slots, (int64_t)9);         /* conv_width 3 - 1 + 7 */
+    CHECK_EQ(kv.plan(G_PLE_TOK)->state_copies, (int64_t)kT3);
+    CHECK_EQ(align4096(kv.plan(G_PLE_TOK)->bytes_per_state * kv.plan(G_PLE_TOK)->n_states), 4096LL);
+    CHECK_EQ(kv.plan(G_PLE_CONV)->conv_slots, (int64_t)16);       /* conv_width 10 - 1 + 7 */
+    CHECK_EQ(align4096(kv.plan(G_PLE_CONV)->bytes_per_state * kv.plan(G_PLE_CONV)->n_states),
+             2949120LL);                                          /* 2.81 MiB */
+}
+
+TEST(three_passes_declare_two_dense_read_pass_caches) {
+    /* Q = loop_passes - 1 caches, each the core window's 4 attention layers at 1552 B a token --
+     * the single largest term of the T=3 reservation, and the one that doubles again. */
+    KVManager kv;
+    CHECK_EQ(kv.plan_groups(groups_for(kT3), three()), RAD_OK);
+    const int64_t blocks = kv_context_blocks(4, kMaxCtx, kMaxSeqs);
+    CHECK_EQ(blocks, 196608);
+
+    CHECK_EQ(kv.plan(G_PASS)->bytes_per_block, 6208LL);
+    CHECK(kv.plan(G_PASS)->dense_read);
+    CHECK(kv.plan(G_PASS2)->dense_read);
+    CHECK_EQ(kv.plan(G_PASS2)->bytes_per_block, kv.plan(G_PASS)->bytes_per_block);
+    CHECK_EQ(rad::kv_ceiling_bytes(*kv.plan(G_PASS2), blocks, 0), 1220542464LL);   /* 1164.00 MiB */
+    CHECK_EQ(rad::kv_ceiling_bytes(*kv.plan(G_PASS), blocks, 0)
+                 + rad::kv_ceiling_bytes(*kv.plan(G_PASS2), blocks, 0), 2441084928LL);
+
+    /* Both are paged, so each carries its own 4 KiB alignment unit on top: 2 caches at T=3 against
+     * 1 at T=2 and none at T=1. */
+    int64_t units = 0;
+    for (const KVGroupPlan& p : kv.plans()) if (p.paged()) units += 4096;
+    CHECK_EQ(units, 4 * 4096);                                    /* attn, bkey, p1, p2 */
+}
+
+TEST(the_three_pass_checkpoint_blob_carries_three_copies) {
+    KVManager kv;
+    CHECK_EQ(kv.plan_groups(groups_for(kT3), three()), RAD_OK);
+    const KVGroupPlan& p = *kv.plan(G_STATE);
+
+    /* ckpt_copies() = state_passes = 3, ckpt_slot_stride() = state_copies / passes = 2, and the
+     * product is the whole blob: the walk takes copies 0, 2, 4 -- one committed state a pass --
+     * and never the 2 factor slots a speculating pass owns (core/mem/kv.h:185-191). */
+    CHECK_EQ(p.ckpt_copies(), (int64_t)kT3);
+    CHECK_EQ(p.ckpt_slot_stride(), (int64_t)2);
+    CHECK_EQ(p.ckpt_copies() * p.ckpt_slot_stride(), p.state_copies);      /* 3 * 2 == 6 */
+    CHECK(p.ckpt_copies() != 2 * p.state_passes);                          /* passes, not 2 x passes */
+
+    /* (54.00 + 3.5156 + 0.0349 + 36 B + 320 KiB) x 3 = 173.59 MiB a rank; the engine prints the
+     * slot as the ranks' sum, so TP2 shows twice this (core/engine_bringup.cpp:5449-5460). */
+    int64_t want = 0;
+    for (const KVGroupPlan& g : kv.plans())
+        if (g.stateful()) want += g.bytes_per_state * g.ckpt_copies();
+    CHECK_EQ(kv.checkpoint_bytes(), want);
+    CHECK_EQ(kv.checkpoint_bytes(), 3 * (56623104LL + 3686400LL + 36608LL + 36LL + 327680LL));
+    CHECK_EQ(kv.checkpoint_bytes(), 182021484LL);
+    CHECK_EQ(2 * kv.checkpoint_bytes() / (1024 * 1024), 347LL);   /* the printed slot, 347 MiB */
+
+    /* And still no stage promised a looped build cannot fill: every stateful group has
+     * state_passes > 1, so the stage's `lin` sum is empty and stage_bytes_ stays 0
+     * (core/mem/kv.cpp:357-367). */
+    CHECK_EQ(kv.ckpt_stage_bytes(), 0);
+}
+
+TEST(the_three_pass_ceiling_is_2_93_gib_over_one_pass) {
+    KVManager three_kv, one, two;
+    CHECK_EQ(three_kv.plan_groups(groups_for(kT3), three()), RAD_OK);
+    Config c = served();
+    c.loop_passes = 1;
+    CHECK_EQ(one.plan_groups(groups_for(1), c), RAD_OK);
+    CHECK_EQ(two.plan_groups(groups_for(kPasses), served()), RAD_OK);
+
+    /* fixed_ at T=3: 972.00 + 31.64 + 0.63 (658,944 padded) + 0.0039 + 2.81 + 4 x 4096 B. */
+    CHECK_EQ(three_kv.fixed_bytes(),
+             1019215872LL + 33177600LL + 659456LL + 4096LL + 2949120LL + 4 * 4096LL);
+    CHECK_EQ(three_kv.fixed_bytes(), 1056022528LL);               /* 1007.10 MiB */
+
+    /* ceiling(max_ctx) = fixed_ + 196,608 x (20,176 + 3,328 + 2 x 6,208) = 7.56 GiB a card. */
+    CHECK_EQ(three_kv.ceiling(kMaxCtx), 8118181888LL);            /* 7742.10 MiB = 7.56 GiB */
+    CHECK(two.ceiling(kMaxCtx) < three_kv.ceiling(kMaxCtx));
+
+    /* Delta vs --loop-passes 1, term by term: two more pass caches and their units, four more
+     * LINEAR copies, two more conv copies, and the tail's wider padding. */
+    const int64_t d_lin   = (2 * kT3 - 2) * kMaxSeqs * 56623104LL;        /* 648.00 MiB */
+    const int64_t d_conv  = (kT3 - 1) * kMaxSeqs * 3686400LL;             /* 21.09 MiB */
+    const int64_t d_tail  = align4096(2 * kT3 * kMaxSeqs * 36608LL) - align4096(2 * kMaxSeqs * 36608LL);
+                                                                          /* 0.42 MiB */
+    const int64_t d_ple   = align4096(kT3 * kMaxSeqs * 36LL) - align4096(kMaxSeqs * 36LL)
+                                + (kT3 - 1) * kMaxSeqs * 327680LL;        /* 1.88 MiB */
+    const int64_t d_cache = (int64_t)(kT3 - 1) * 196608LL * 6208LL + (int64_t)(kT3 - 1) * 4096LL;
+    CHECK_EQ(three_kv.ceiling(kMaxCtx) - one.ceiling(kMaxCtx),
+             d_lin + d_conv + d_tail + d_ple + d_cache);
+    CHECK_EQ(three_kv.ceiling(kMaxCtx) - one.ceiling(kMaxCtx), 3145093120LL);   /* +2.93 GiB */
+
+    /* And the step the GPU window prices against the shipped T=2 run: one more pass cache and two
+     * more copies of each stateful group -- +1.46 GiB a card, which the expert planner gives back
+     * 1:1 from resident experts (core/mem/vram_budget.cpp:293-294). */
+    CHECK_EQ(three_kv.ceiling(kMaxCtx) - two.ceiling(kMaxCtx), 1572544512LL);   /* +1.46 GiB */
+    CHECK(three_kv.ceiling(kMaxCtx) - two.ceiling(kMaxCtx) > 1400LL * 1024 * 1024);
+    CHECK_EQ(three_kv.checkpoint_bytes() - two.checkpoint_bytes(), 60673828LL); /* +57.86 MiB a rank */
 }
 
 RAD_TEST_MAIN()
