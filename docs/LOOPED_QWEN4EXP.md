@@ -12,7 +12,41 @@ This fork extends Radiance 2.4.1 (`feat/looped-qwen4exp`) to serve [`alesha-pro/
 
 ---
 
-## 2. Quick Start
+## 2. Hardware, OS & Build Replication (Dual R9700 `gfx1201`)
+
+Verified reference environment:
+- **GPUs**: 2x AMD Radeon AI PRO R9700 (`gfx1201`, 31.86 GiB VRAM each, P2P enabled) for TP2 serving; an optional 3rd display GPU (e.g. Radeon RX 9060 XT `gfx1200`) is automatically ignored by Radiance when the first two devices share `gfx1201` (or pin explicitly with `ROCR_VISIBLE_DEVICES=0,1`).
+- **Host / Kernel**: x86_64 (`Ryzen 9 9900X`, `64 GiB` DDR5), Linux kernel with `iommu=pt`, `transparent_hugepage=madvise`, `amdgpu.cwsr_enable=1`, `ttm.pages_limit=10485760`, and firmware **Above 4G Decoding** + **Resizable BAR** enabled.
+- **ROCm**: `HIP 7.2.x` (`ROCm 7.2+` or `10.1`), CMake 3.21+, Ninja, C++20.
+
+### Build from Source
+
+```sh
+git clone -b feat/looped-qwen4exp https://github.com/mdtita/radiance.git radiance-looped
+cd radiance-looped
+cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'
+cmake --build build -j 8
+
+# Host tests (no GPU required)
+ROCR_VISIBLE_DEVICES=99 ctest --test-dir build -L fast -j 8
+
+# GPU verification (stop any running server on the cards first)
+ctest --test-dir build -R '^mem_test_card$' --output-on-failure
+./build/bin/r4d_selftest ./build/radiance_home/kernels/libr4d.so --case row_rms_bf16
+```
+
+### Model & Adapter Setup
+
+```sh
+# 1. Base model (.rad IQR-V4 container)
+#    Download StillDeadcode/qwen3.8-next-flash-iqr-v4 -> /path/to/qwen3.8-next-flash-iqr-v4.rad
+# 2. Looped adapter (alesha-pro/Looped-Qwen3.8-Flash-Next)
+#    Place ckpt_final.json and ckpt_final.safetensors in /path/to/looped-ref/
+```
+
+---
+
+## 3. Quick Start
 
 Point `--loop-adapter` (or `loop-adapter` in YAML) at a directory containing `ckpt_final.json` and `ckpt_final.safetensors` from `alesha-pro/Looped-Qwen3.8-Flash-Next`, and set `--loop-passes`:
 
@@ -75,14 +109,24 @@ curl -sf http://127.0.0.1:8000/metrics | grep loop_adapter
 
 All benchmarks were run with `evalplus` (`HumanEval+`, `n=164`), `math-ai/aime25` (`AIME 2025`, `n=30`), and 32k-context streaming throughput/concurrency probes (`VmSwap: 0 kB`, `0` preemptions across all runs):
 
-### Quality
+### Quality (with Published Unquantized BF16 Reference)
 
 | Mode | Spec (`MTP`) | HumanEval+ Base (`n=164`) | HumanEval+ Plus (`n=164`) | HE+ Total / Reasoning Tokens | AIME 2025 (`n=30`) | AIME Total Tokens (`avg`) |
 |---|---:|---:|---:|---:|---:|---:|
-| `baseline_stock` | 5 | `0.921` (`92.1%`) | `0.890` (`89.0%`) | `137,232` / `113,007` | `25/30` (`83.33%`) | `368,147` (`12,271.6`) |
-| `looped_T1` | 5 | `0.951` (`95.1%`, +3.0 pp) | `0.915` (`91.5%`, +2.5 pp) | `120,381` (-12.3%) / `93,902` (-16.9%) | — | — |
-| `looped_T2_spec` | 5 | **`0.970` (`97.0%`, +4.9 pp)** | **`0.939` (`93.9%`, +4.9 pp)** | **`94,558` (-31.1%) / `63,705` (-43.6%)** | **`27/30` (`90.00%`, +6.67 pp)** | **`342,979` (`11,432.6`, -6.8%)** |
-| `looped_T3_spec` | 5 | `0.970` (`97.0%`, +4.9 pp) | `0.933` (`93.3%`, +4.3 pp) | `105,031` (-23.5%) / `75,022` (-33.6%) | — | — |
+| `baseline_stock` (`iqr-v4`) | 5 | `0.921` (`151/164`) | `0.890` (`89.0%`) | `137,232` / `113,007` | `25/30` (`83.33%`) | `368,147` (`12,271.6`) |
+| `looped_T1` (`iqr-v4`) | 5 | `0.951` (`95.1%`, +3.0 pp) | `0.915` (`91.5%`, +2.5 pp) | `120,381` (-12.3%) / `93,902` (-16.9%) | — | — |
+| `looped_T2_spec` (`iqr-v4`) | 5 | **`0.970` (`159/164`, +4.9 pp)** | **`0.939` (`93.9%`, +4.9 pp)** | **`94,558` (-31.1%) / `63,705` (-43.6%)** | **`27/30` (`90.00%`, +6.67 pp)** | **`342,979` (`11,432.6`, -6.8%)** |
+| `looped_T3_spec` (`iqr-v4`) | 5 | `0.970` (`159/164`, +4.9 pp) | `0.933` (`93.3%`, +4.3 pp) | `105,031` (-23.5%) / `75,022` (-33.6%) | — | — |
+| *Published `Qwen3.8-Flash-Next` BF16 (external ref, not run locally)* | — | *`96%–98%` (`158–161/164` HumanEval)* | — | — | *`~91.92%`* | — |
+
+On `qwen3.8-next-flash-iqr-v4.rad`, `looped_T2_spec` closes ~`78%` of the `-8.59 pp` quantization gap to published unquantized `BF16` on `AIME 2025` (`90.00%` vs `~91.92%`) and matches the published `96%–98%` `BF16` band on `HumanEval` (`97.0%`, `159/164`).
+
+### Methodology & Sample Audit
+
+- **Greedy decoding**: `temperature: 0.0`, `top_k: 1`, `enable_thinking: true`, `workers: 3` (`--max-num-seqs 3`), streaming OpenAI `/v1/chat/completions`.
+- **`HumanEval+`**: Full `164` problems scored by `evalplus.evaluate --dataset humaneval` (`max_tokens: 4096`, extracting the ```python``` block containing `entry_point`).
+- **`AIME 2025`**: Full `30` problems from `math-ai/aime25` (`max_tokens: 32768`, `\boxed{...}` integer extraction). `baseline_stock` had `4` `32768`-token truncations (`pred=None`); `looped_T2_spec` reduced truncations to `3` (`2` `pred=None`).
+- **Throughput probes**: `cold_32k` uses a `43,211`-token synthetic prompt (`max_tokens: 256`; `looped_T2_spec` stopped early at `202` tokens in the standalone HE+ run and `256` tokens in `perf-window.sh`); `single_decode_1k` (`43,008` cached tokens, `1,024` generated), `batch3_decode` (`3x 512` tokens), and `concurrent_parent` + `concurrent_sub` (`5,301` uncached tokens) measure steady-state decode and mixed prefill/decode interleaving.
 
 ### Throughput, Latency & Memory (`perf-window.sh` / Stage 4)
 
