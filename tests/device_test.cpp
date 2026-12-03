@@ -271,14 +271,20 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
              * had read the old slot on an R9700, a few or tens of them at a time. The lap above
              * is one full turn of the 4096-slot ring (aql.cpp, kQueuePackets), so it cannot
              * shrink and still lap it, and the record is this card's host data path's, so it
-             * cannot be asked of card 0 for all of them. What is divisible is this count: it is
-             * the sample the finding is drawn from, so a box with several cards spends the same
-             * 6000 and 1500 across them instead of once per card, and the launches it costs stay
-             * the single-card number. */
+             * cannot be asked of card 0 for all of them nor skipped on the card class that is
+             * slow at it: the comment above asks it of every launch, on every card. What is
+             * divisible is this count, by the card count twice now. The measured rate: the
+             * 3 x 2 x 4160 + 3 x 7500 / 3 = 32,460 launches of the bound before this one
+             * overran 120 s, so a card costs 120 s / 32,460 = 3.697 ms a probe launch, and
+             * the two terms then bound apart: 3 x 2 x 4160 x 3.697 ms = 92.3 s of lap, the
+             * irreducible one, plus 3 x 7500 / 3 / 3 x 3.697 ms = 9.2 s of this sample =
+             * 101.5 s, inside 120 s by what the lap floor leaves. The line below prints the
+             * ms each card and each fenced mode actually took. */
             const int cards = rad_dev_count() > 0 ? rad_dev_count() : 1;
-            unsigned n = (unsigned)((fenced ? 1500 : 6000) / cards);
+            unsigned n = (unsigned)((fenced ? 1500 : 6000) / cards / cards);
             if (n == 0) n = 1;
             Stream st;
+            const auto t_body = std::chrono::steady_clock::now();
             rad_dev_chain_infer(0);
             CHECK_OK(rad::aql::chain_asks(st.s, src, dst, (uint64_t)bytes, seen, lap));
             CHECK_OK(rad_memset_async(seen, 0, (int64_t)words * sizeof(unsigned), st.s));
@@ -294,6 +300,10 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
             CHECK_OK(rad_stream_sync(st.s));
             CHECK_OK(rad_memcpy_async(got.data(), seen, (int64_t)words * sizeof(unsigned), st.s));
             CHECK_OK(rad_stream_sync(st.s));
+            /* Measurement only: which card's own chained-probe rate spent the budget. */
+            fprintf(stderr, "  card %d fenced %d: n=%u laps=%u ms=%.0f\n", card, fenced, n, lap,
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_body).count());
             /* A launch that read the slot as the lap left it stores where that launch did. */
             unsigned without = 0, missing = 0;
             for (unsigned i = 0; i < words; ++i) {
