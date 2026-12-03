@@ -30,9 +30,8 @@ cmake --build build -j 8
 # Host tests (no GPU required)
 ROCR_VISIBLE_DEVICES=99 ctest --test-dir build -L fast -j 8
 
-# GPU verification (stop any running server on the cards first)
-ctest --test-dir build -R '^mem_test_card$' --output-on-failure
-./build/bin/r4d_selftest ./build/radiance_home/kernels/libr4d.so --case row_rms_bf16
+# GPU verification (stop any running server on the cards first; pin 0,1 on mixed-GPU hosts)
+ROCR_VISIBLE_DEVICES=0,1 ctest --test-dir build -L gpu --output-on-failure   # 31/31 pass (~12 min)
 ```
 
 ### Model & Adapter Setup
@@ -153,5 +152,5 @@ On `qwen3.8-next-flash-iqr-v4.rad`, `looped_T2_spec` closes ~`78%` of the `-8.59
 1. **`dflash_bridges` skipped**: The adapter checkpoint includes 9 `dflash_bridges` tensors for DFlash drafters; `qwen4exp` drafts with its built-in MTP head and skips them cleanly.
 2. **Speculative ceiling (`--loop-passes <= 4`)**: Fused GDN update launchers bound `sidx_stride <= 25` (`6` columns per pass with speculation), so `--loop-passes > 4` with speculation is refused at declare.
 3. **`F32 -> BF16` `scale_rows` narrowing**: The workspace entry narrows `row_rms` from `F32` to `BF16` (`~4e-3` rel) because `scale_rows` constrains `s` to the stream dtype.
-4. **GPU CTest status**: `kbench` (`61.67 s`), `mem_test_card`, and `27/31` GPU tests pass; `device_test_{card,nosvm,hostkargs}` still time out at `120 s` inside `a_copy_issued_after_a_pause_finds_the_record_written_for_it` (`device_test` fast passes in `27.23 s`).
+4. **GPU CTest status**: On the two serving R9700s (`ROCR_VISIBLE_DEVICES=0,1`), `ctest -L gpu` passes **`31/31`** (`736.64 s`, including `r4d_selftest` `347.19 s`, `kbench` `60.48 s`, `kbench_moe` `61.23 s`, `mem_test_card` `0.44 s`, and `device_test_{card,nosvm,hostkargs}` `12.73–14.97 s`). Without `ROCR_VISIBLE_DEVICES=0,1`, the `gfx1200` desktop display GPU (`card 2`) hangs inside `a_copy_issued_after_a_pause_finds_the_record_written_for_it`.
 5. **Host suite**: `ctest -L fast -j 8` passes `235/235` under `ROCR_VISIBLE_DEVICES=99` (with `runtime_test` sensitive to `RAD_TEST_CPU_BUDGET=10` only when heavily oversubscribed by concurrent builds).
