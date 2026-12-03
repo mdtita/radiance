@@ -282,14 +282,18 @@ __global__ __launch_bounds__(kThreads) void r4dchain_probe_ask(const u32x4* __re
                                                                u32x4* __restrict__ dst, uint64_t n,
                                                                unsigned* __restrict__ seen, unsigned v,
                                                                unsigned long long* __restrict__ ctr) {
-    const bool found = rad_chain_rec() != nullptr;
-    rad_chain_wait();
+    /* One read of the argument segment for all three uses: the record's fields cannot change under
+     * a running kernel (chain_kernel.h), so `found`, the wait and the completion see the same
+     * values the three separate rad_chain_rec() calls read. */
+    RadChainRec rec{};
+    const bool found = rad_chain_load(&rec);
+    if (found) rad_chain_wait(rec);
     const uint64_t stride = (uint64_t)gridDim.x * kThreads;
     for (uint64_t i = (uint64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) dst[i] = src[i];
     if (threadIdx.x == 0)
         __hip_atomic_fetch_or(&seen[v - 1u], found ? v : (v | 0x80000000u), __ATOMIC_RELAXED,
                               __HIP_MEMORY_SCOPE_AGENT);
-    rad_chain_done();
+    if (found) rad_chain_done(rec);
     if (!found && threadIdx.x == 0)
         __hip_atomic_fetch_add(ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 }
