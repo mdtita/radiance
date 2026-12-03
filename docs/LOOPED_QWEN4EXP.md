@@ -1,0 +1,108 @@
+# Looped-Qwen3.8-Flash-Next Integration (`--loop-adapter`, `--loop-passes`)
+
+This fork extends Radiance 2.4.1 (`feat/looped-qwen4exp`) to serve [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) recurrent-depth adapters on top of frozen `qwen4exp` (`.rad` IQR-V4 / FP8) checkpoints with TP2 tensor parallelism, MTP speculative decoding, prefix caching, and zero-regression fallback when `--loop-adapter` is unset.
+
+---
+
+## 1. Compatibility with Mainline Radiance
+
+- **Zero-regression when unset**: Without `--loop-adapter`, `radiance --config ... --check` is byte-identical to mainline Radiance 2.4.1, and `patched_off` matches `baseline_stock` (`219.80` vs `220.36 tok/s` single-stream decode, `4.63 GiB/card` KV cache, `6.78 GiB/rank` host-streamed experts, `0` preemptions).
+- **Telemetry compatibility**: `/stats` and `/server_info` always include `loop_adapter` (`available: false` when unset); Prometheus `/metrics` (`radiance:loop_adapter_*`) and the dashboard UI badge only appear when a loop adapter is loaded.
+- **License**: Apache-2.0, preserving upstream [`LICENSE`](../LICENSE) and [`NOTICE`](../NOTICE).
+
+---
+
+## 2. Quick Start
+
+Point `--loop-adapter` (or `loop-adapter` in YAML) at a directory containing `ckpt_final.json` and `ckpt_final.safetensors` from `alesha-pro/Looped-Qwen3.8-Flash-Next`, and set `--loop-passes`:
+
+```yaml
+server:
+  host: 0.0.0.0
+  port: 8000
+  radiance-home: /path/to/radiance-looped/build/radiance_home
+
+cards: all
+
+models:
+  qwen4exp:
+    model: /path/to/qwen3.8-next-flash-iqr-v4.rad
+    tp: 2
+    tp-wire: exact
+    max-num-seqs: 3
+    max-model-len: 262144
+    kv-cache-dtype: i6r
+    placement: expert_tiered
+    host-pool-mib: 24576
+    prefix-cache-mib: 4096
+    prefix-resume: nearest
+    num-speculative-tokens: 5
+    draft-coupling: on
+    draft-verify: traversal
+    draft-depth: adaptive
+    draft-depth-stop: 0.85
+    draft-depth-lag: 1
+    draft-suffix: on
+    loop-adapter: /path/to/looped-ref
+    loop-passes: 2   # 1 = coda LoRAs only (~184-205 tok/s); 2 = recommended quality/speed sweet spot
+```
+
+Launch and verify:
+
+```sh
+./build/bin/radiance --config radiance-qwen4exp.yaml
+curl -sf http://127.0.0.1:8000/stats | jq '.loop_adapter'
+curl -sf http://127.0.0.1:8000/metrics | grep loop_adapter
+./build/bin/radiance diagnose --url http://127.0.0.1:8000 | grep loop-
+```
+
+---
+
+## 3. Architecture & Implementation Map
+
+| Component | Files | Summary |
+|---|---|---|
+| CLI & config | `core/config.cpp` | `--loop-adapter <dir>` and `--loop-passes <1..max_passes>`; validates `--loop-passes <= 4` when a speculative draft window is active (`sidx_stride <= 25` fused launcher ceiling). |
+| Adapter loader | `core/loop/loop_adapter.h`, `core/loop/loop_adapter.cpp` | Parses `ckpt_final.json` and `ckpt_final.safetensors`, packs core/coda LoRA pools, entry/mixer factors, and `workspace_gate_scale`/`anchor` weights, computes salted prefix digest, and skips `dflash_bridges` with a warning on MTP-drafting models. |
+| Per-pass KV & GDN state | `core/mem/kv.h`, `core/mem/kv.cpp`, `core/engine_bringup.cpp` | Allocates `passes * (spec ? 2 : 1)` GDN/conv `state_copies`, `kv_attn_p1..p(T-1)` paged attention groups, multi-pass `checkpoint_copy`, and salted prefix-cache chains; supports `num-speculative-tokens > 0` for `loop-passes <= 4`. |
+| Looped core execution | `arch/qwen4exp_fp8/qwen4exp_fp8.cpp`, `arch/common/rad_block_loop_lora.h`, `arch/common/rad_block_attn_gated_q.h`, `arch/common/rad_block_gdn_q.h`, `arch/common/rad_block_moe_q.h` | Runs layers `16..32` for `T` passes (pass 0 on base weights, passes `1..T-1` with workspace entry/mixer + per-pass LoRA deltas) followed by `8` coda layers (`32..40`), with TP2 sharding across uneven `shared_expert` splits and `w.attn` activation routing for `o_proj`. |
+| GPU & CPU kernels | `libr4d/r4d_rows.cpp`, `libr4d/r4d_hip.hip`, `libref/ref_rows.cpp`, `core/build/rad_bufplan.cpp` | Adds `row_rms_bf16` (`r4d_selftest --case row_rms_bf16`) and exempts `RAD_BUF_DERIVED` in `plan_level` so `projection_on` emits zero activation-arena level warnings. |
+| Server, metrics & UI | `core/server/iface.h`, `core/server/adapters.h`, `core/server/admin.cpp`, `core/server/metrics.cpp`, `core/diag/diagnose.cpp`, `dashboard/`, `core/server/dashboard_page.h` | Exposes `loop_adapter` on `/stats` and `/server_info`, `radiance:loop_adapter_*` gauges on `/metrics`, `loop-*` fields in `radiance diagnose`, and a conditional dashboard badge. |
+
+---
+
+## 4. Measured Benchmarks (`qwen3.8-next-flash-iqr-v4.rad`, TP=2 on Dual Radeon AI PRO R9700)
+
+All benchmarks were run with `evalplus` (`HumanEval+`, `n=164`), `math-ai/aime25` (`AIME 2025`, `n=30`), and 32k-context streaming throughput/concurrency probes (`VmSwap: 0 kB`, `0` preemptions across all runs):
+
+### Quality
+
+| Mode | Spec (`MTP`) | HumanEval+ Base (`n=164`) | HumanEval+ Plus (`n=164`) | HE+ Total / Reasoning Tokens | AIME 2025 (`n=30`) | AIME Total Tokens (`avg`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `baseline_stock` | 5 | `0.921` (`92.1%`) | `0.890` (`89.0%`) | `137,232` / `113,007` | `25/30` (`83.33%`) | `368,147` (`12,271.6`) |
+| `looped_T1` | 5 | `0.951` (`95.1%`, +3.0 pp) | `0.915` (`91.5%`, +2.5 pp) | `120,381` (-12.3%) / `93,902` (-16.9%) | — | — |
+| `looped_T2_spec` | 5 | **`0.970` (`97.0%`, +4.9 pp)** | **`0.939` (`93.9%`, +4.9 pp)** | **`94,558` (-31.1%) / `63,705` (-43.6%)** | **`27/30` (`90.00%`, +6.67 pp)** | **`342,979` (`11,432.6`, -6.8%)** |
+| `looped_T3_spec` | 5 | `0.970` (`97.0%`, +4.9 pp) | `0.933` (`93.3%`, +4.3 pp) | `105,031` (-23.5%) / `75,022` (-33.6%) | — | — |
+
+### Throughput, Latency & Memory (`perf-window.sh` / Stage 4)
+
+| Metric | `baseline_stock` | `patched_off` | `looped_T1` (spec=5) | `looped_T2` (spec=0) | **`looped_T2_spec` (spec=5)** | `looped_T3_spec` (spec=5) |
+|---|---:|---:|---:|---:|---:|---:|
+| `cold_32k` prefill (`tok/s`) | `7,378.9` | `5,820.7` | `7,001.5` | `4,671.5` | `4,472.3` | `3,219.9` |
+| `single_decode_1k` (`tok/s`) | `220.36` | `219.80` | `183.63` | `60.86` | **`123.64`** | `76.76` |
+| `batch3_decode` aggregate (`tok/s`) | `477.76` | `432.92` | `391.84` | `142.68` | **`255.91`** | `154.73` |
+| `step_ms_decode_best` (`ms`) | `11.20` | `11.84` | `13.41` | `16.10` | `21.19` | `29.14` |
+| `draft_accept` | `0.676` | `0.591` | `0.595` | `0.0` | `0.602` (`0.665–0.699` full eval) | `0.609` (`0.689` HE+) |
+| KV cache / card (`GiB`) | `4.63` | `4.63` | `4.63` | `5.43` | `6.10` | `7.56` |
+| `experts-from-host` / rank (`GiB`) | `6.78` | `6.78` | `6.80` | `7.41` | `8.88` | `10.78` |
+| `VmRSS` / `VmSwap` | `27.42 GB` / `0 kB` | `27.41 GB` / `0 kB` | `28.42 GB` / `0 kB` | `32.97 GB` / `0 kB` | `36.56 GB` / `0 kB` | `40.91 GB` / `0 kB` |
+
+---
+
+## 5. Known Limitations & Future Work
+
+1. **`dflash_bridges` skipped**: The adapter checkpoint includes 9 `dflash_bridges` tensors for DFlash drafters; `qwen4exp` drafts with its built-in MTP head and skips them cleanly.
+2. **Speculative ceiling (`--loop-passes <= 4`)**: Fused GDN update launchers bound `sidx_stride <= 25` (`6` columns per pass with speculation), so `--loop-passes > 4` with speculation is refused at declare.
+3. **`F32 -> BF16` `scale_rows` narrowing**: The workspace entry narrows `row_rms` from `F32` to `BF16` (`~4e-3` rel) because `scale_rows` constrains `s` to the stream dtype.
+4. **GPU CTest timeouts**: Under `ctest -L gpu` (`RESOURCE_LOCK card`), `device_test_{card,nosvm,hostkargs}` and `r4d_selftest` hit their CTest timeouts while `27/31` GPU tests (including `mem_test_card`) pass.
+5. **Host suite**: `ctest -L fast -j 8` passes `235/235` under `ROCR_VISIBLE_DEVICES=99` (with `runtime_test` sensitive to `RAD_TEST_CPU_BUDGET=10` only when heavily oversubscribed by concurrent builds).
