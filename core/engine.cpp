@@ -3476,10 +3476,11 @@ std::string Engine::engine_info() const {
                                     { "resolved", table_placement_name(cfg_.tower_resolved) } };
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["control_vector"]         = Json::parse(cvec_json());
-    /* The looped core, only when this deployment loaded one: with --loop-adapter unset the key is
-     * absent and /server_info is the byte-identical object it has always been. */
-    if (loop_adapter_.tensor_count() > 0)
-        e["loop_adapter"] = Json::parse(loop_adapter_json());
+    /* The looped core, in the same shape as the control vector above: the key is always there,
+     * and `available` -- false with no adapter -- is what a client tests before reading the
+     * rest. The page declares `engine.loop_adapter` in kPageReads, and every declared field must
+     * be one the route emits (dashboard_test), so an unconditional key is the pattern's rule. */
+    e["loop_adapter"] = Json::parse(loop_adapter_json());
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
     e["deterministic"]          = cfg_.deterministic;
 

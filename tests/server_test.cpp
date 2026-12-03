@@ -1351,10 +1351,11 @@ TEST(a_mapped_effort_reaches_the_template_as_the_deployments_word) {
     CHECK(has(check({ { "high", "ultra" } }), "high=ultra"));
 }
 
-/* The looped core's adapter (--loop-adapter), on the wire: with no adapter the engine leaves
- * every callback null, so /stats carries no `loop_adapter` key and /metrics issues no
- * `radiance:loop_adapter_*` name -- a deployment without the feature is 100% invisible. With one
- * loaded the callbacks are wired and both surfaces carry the object and the gauges. */
+/* The looped core's adapter (--loop-adapter), on the wire. With no adapter /stats carries
+ * { "available": false } and nothing else -- the page may read the field, but no pass, window or
+ * byte figure is claimed -- and /metrics issues no `radiance:loop_adapter_*` name at all, so a
+ * deployment without the feature scrapes exactly the names it always did. With one loaded the
+ * callbacks are wired and both surfaces carry the full object and the gauges. */
 TEST(stats_and_metrics_report_a_loop_adapter_only_when_one_is_loaded) {
     FakeScheduler sched;
     FakeTokenizer tok;
@@ -1364,44 +1365,83 @@ TEST(stats_and_metrics_report_a_loop_adapter_only_when_one_is_loaded) {
     d.tok = &tok;
     d.chat = &tmpl;
     ServerOptions o;
+    Server srv(d, o);   /* every loop_adapter callback null, as an engine without one wires */
+    const json j = json::parse(srv.router().call("GET", "/stats").body);
+    CHECK(j.contains("loop_adapter"));                    /* the page reads the field... */
+    CHECK_EQ(j["loop_adapter"].size(), 1u);               /* ...and nothing else is claimed */
+    CHECK(!j["loop_adapter"]["available"].get<bool>());
+    const std::string m = srv.router().call("GET", "/metrics").body;
+    CHECK(m.find("radiance:loop_adapter") == std::string::npos);   /* the family stays out */
+}
+
+/* /server_info splices Engine::engine_info() from ServerOptions::engine_info
+ * (core/server/admin.cpp:510-522): the key is present either way, `available` separates. */
+TEST(server_info_reports_the_loop_adapter_object) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeChatTemplate tmpl;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.chat = &tmpl;
+    ServerOptions o;
+    o.engine_info = R"({"loop_adapter": {"available": false}})";
     {
-        Server srv(d, o);   /* every loop_adapter callback null, as an engine without one wires */
-        const json j = json::parse(srv.router().call("GET", "/stats").body);
-        CHECK(!j.contains("loop_adapter"));
-        const std::string m = srv.router().call("GET", "/metrics").body;
-        CHECK(m.find("radiance:loop_adapter") == std::string::npos);
-        const json si = json::parse(srv.router().call("GET", "/server_info").body);
-        CHECK(!si.contains("loop_adapter"));
-    }
-    {
-        d.loop_adapter.available = [] { return true; };
-        d.loop_adapter.json = [] {
-            return std::string(R"({"available":true,"passes":2,"max_passes":8,"t_max":-1,)"
-                               R"("core_start":16,"core_end":32,"core_len":16,"coda_layers":8,)"
-                               R"("core_gdn_steps":12,"core_qsa_steps":4,"entry_rank":128,)"
-                               R"("mixer_rank":128,"lora_rank":16,"digest":"a6a72100bfcdd447",)"
-                               R"("vram_bytes":153629440,"extra_kv_groups":1,)"
-                               R"("dflash_bridges_skipped":9})");
-        };
-        d.loop_adapter.passes = [] { return (int64_t) 2; };
-        d.loop_adapter.vram_bytes = [] { return (int64_t) 153629440; };
-        d.loop_adapter.bridges_skipped = [] { return (int64_t) 9; };
         Server srv(d, o);
-        const json j = json::parse(srv.router().call("GET", "/stats").body);
-        CHECK(j["loop_adapter"]["available"].get<bool>());
-        CHECK_EQ(j["loop_adapter"]["passes"].get<int64_t>(), 2);
-        CHECK_EQ(j["loop_adapter"]["core_start"].get<int64_t>(), 16);
-        CHECK_EQ(j["loop_adapter"]["core_end"].get<int64_t>(), 32);
-        CHECK_EQ(j["loop_adapter"]["vram_bytes"].get<int64_t>(), 153629440);
-        CHECK_EQ(j["loop_adapter"]["extra_kv_groups"].get<int64_t>(), 1);
-        CHECK_EQ(j["loop_adapter"]["dflash_bridges_skipped"].get<int64_t>(), 9);
-        CHECK_EQ(j["loop_adapter"]["digest"].get<std::string>(), "a6a72100bfcdd447");
-        const std::string m = srv.router().call("GET", "/metrics").body;
-        CHECK(m.find("radiance:loop_adapter_passes") != std::string::npos);
-        CHECK(m.find("radiance:loop_adapter_vram_bytes") != std::string::npos);
-        CHECK(m.find("radiance:loop_adapter_bridges_skipped") != std::string::npos);
-        CHECK(m.find("radiance:loop_adapter_passes{") != std::string::npos);
+        const json si = json::parse(srv.router().call("GET", "/server_info").body);
+        CHECK(si["engine"].contains("loop_adapter"));
+        CHECK_EQ(si["engine"]["loop_adapter"].size(), 1u);
+        CHECK(!si["engine"]["loop_adapter"]["available"].get<bool>());
     }
+    o.engine_info = R"({"loop_adapter": {"available": true, "passes": 2, "core_start": 16,)"
+                    R"("core_end": 32, "vram_bytes": 153629440, "extra_kv_groups": 1,)"
+                    R"("dflash_bridges_skipped": 9, "digest": "a6a72100bfcdd447"}})";
+    {
+        Server srv(d, o);
+        const json si = json::parse(srv.router().call("GET", "/server_info").body);
+        CHECK(si["engine"]["loop_adapter"]["available"].get<bool>());
+        CHECK_EQ(si["engine"]["loop_adapter"]["passes"].get<int64_t>(), 2);
+        CHECK_EQ(si["engine"]["loop_adapter"]["vram_bytes"].get<int64_t>(), 153629440);
+        CHECK_EQ(si["engine"]["loop_adapter"]["dflash_bridges_skipped"].get<int64_t>(), 9);
+    }
+}
+
+TEST(stats_with_a_loop_adapter_loaded_carry_every_field) {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeChatTemplate tmpl;
+    Deps d;
+    d.sched = &sched;
+    d.tok = &tok;
+    d.chat = &tmpl;
+    ServerOptions o;
+    d.loop_adapter.available = [] { return true; };
+    d.loop_adapter.json = [] {
+        return std::string(R"({"available":true,"passes":2,"max_passes":8,"t_max":-1,)"
+                           R"("core_start":16,"core_end":32,"core_len":16,"coda_layers":8,)"
+                           R"("core_gdn_steps":12,"core_qsa_steps":4,"entry_rank":128,)"
+                           R"("mixer_rank":128,"lora_rank":16,"digest":"a6a72100bfcdd447",)"
+                           R"("vram_bytes":153629440,"extra_kv_groups":1,)"
+                           R"("dflash_bridges_skipped":9})");
+    };
+    d.loop_adapter.passes = [] { return (int64_t) 2; };
+    d.loop_adapter.vram_bytes = [] { return (int64_t) 153629440; };
+    d.loop_adapter.bridges_skipped = [] { return (int64_t) 9; };
+    Server srv(d, o);
+    const json j = json::parse(srv.router().call("GET", "/stats").body);
+    CHECK(j["loop_adapter"]["available"].get<bool>());
+    CHECK_EQ(j["loop_adapter"]["passes"].get<int64_t>(), 2);
+    CHECK_EQ(j["loop_adapter"]["core_start"].get<int64_t>(), 16);
+    CHECK_EQ(j["loop_adapter"]["core_end"].get<int64_t>(), 32);
+    CHECK_EQ(j["loop_adapter"]["vram_bytes"].get<int64_t>(), 153629440);
+    CHECK_EQ(j["loop_adapter"]["extra_kv_groups"].get<int64_t>(), 1);
+    CHECK_EQ(j["loop_adapter"]["dflash_bridges_skipped"].get<int64_t>(), 9);
+    CHECK_EQ(j["loop_adapter"]["digest"].get<std::string>(), "a6a72100bfcdd447");
+    const std::string m = srv.router().call("GET", "/metrics").body;
+    CHECK(m.find("radiance:loop_adapter_passes") != std::string::npos);
+    CHECK(m.find("radiance:loop_adapter_vram_bytes") != std::string::npos);
+    CHECK(m.find("radiance:loop_adapter_bridges_skipped") != std::string::npos);
+    CHECK(m.find("radiance:loop_adapter_passes{") != std::string::npos);
 }
 
 TEST(server_info_reports_what_a_request_that_leaves_a_field_out_gets) {

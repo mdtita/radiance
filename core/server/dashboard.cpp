@@ -506,16 +506,21 @@ HttpResponse Server::handle_stats(const HttpRequest&) {
             /* A malformed snapshot is not worth failing /stats over; the field is omitted. */
         }
     }
-    /* The looped core's adapter (--loop-adapter), when this deployment has one: `available`, the
-     * served passes and core window, the factor table's VRAM, and the bridges the loader left
-     * out. The callback is null with no adapter, so the key is absent and /stats is what a
-     * deployment without the feature has always returned. */
+    /* The looped core's adapter (--loop-adapter): `available`, and with one loaded the served
+     * passes, the core window, the factor table's VRAM, and the bridges the loader left out. The
+     * key is always emitted, exactly like the control vector above -- `available` is false with
+     * no adapter and the page shows no badge -- because every field kPageReads declares must be
+     * one the route emits. */
     if (deps_.loop_adapter.json) {
         try {
             o["loop_adapter"] = json::parse(deps_.loop_adapter.json());
         } catch (const std::exception&) {
-            /* The same rule as the control vector above: a malformed snapshot omits the field. */
+            /* A malformed snapshot falls back to the same { "available": false } the engine
+             * returns with nothing loaded, so the key never disappears. */
+            o["loop_adapter"] = json::parse(R"({"available": false})");
         }
+    } else {
+        o["loop_adapter"] = json::parse(R"({"available": false})");
     }
     o["uptime_s"]  = unix_now() - started_at_;
     /* The process's start, unix seconds: with a request id, a key unique across restarts. */
