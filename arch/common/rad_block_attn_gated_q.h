@@ -230,6 +230,18 @@ struct AttnGatedQ {
                                { &sk, &kp, "k_proj", w.h,    w.k   },
                                { &sv, &vp, "v_proj", w.h,    w.v   },
                                { &so, &o,  "o_proj", w.attn, w.h.x } };
+        /* One shrink for the three projections that read the same activation plane at the same
+         * K (rad_block_loop_lora.h's group fields): q is the leader and declares `lora_shrink`
+         * with R = 3 * rank over the family's consecutive [q][k][v] A rows; k and v expand only
+         * and read their own 16-column block of the leader's t. A site whose input width
+         * disagrees is left alone -- the group is declared only when every member's K matches. */
+        const bool qkv_group = sq.a != RAD_BUF_NONE && sk.a != RAD_BUF_NONE &&
+                               sv.a != RAD_BUF_NONE && qg.K == kp.K && kp.K == vp.K;
+        if (qkv_group) {
+            sq.group_n = sk.group_n = sv.group_n = 3;
+            sq.group_slot = 0; sk.group_slot = 1; sv.group_slot = 2;
+        }
+        rad_buf g_t = RAD_BUF_NONE;                /* the leader's scratch, once declared */
         for (const Pick& e : pick) {
             LoopLora& s = *e.s;
             if (s.a == RAD_BUF_NONE) continue;
@@ -279,7 +291,13 @@ struct AttnGatedQ {
                                                * pre-rotated to match (build spec section 4) */
             char nm[96];
             std::snprintf(nm, sizeof nm, "L%d.self_attn.%s", layer, e.tag);
+            /* A group member after the leader carries the leader's scratch and issues no shrink. */
+            if (s.group_n > 1 && s.group_slot > 0) {
+                s.expand_only = true;
+                s.t = g_t;
+            }
             RAD_ARCH_TRY(declare_loop_lora(b, &s, nm, adt));
+            if (s.group_n > 1 && s.group_slot == 0) g_t = s.t;
         }
         lo_q = sq; lo_k = sk; lo_v = sv; lo_o = so;
         return RAD_OK;

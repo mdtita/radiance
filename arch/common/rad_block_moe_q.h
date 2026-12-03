@@ -1916,6 +1916,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             for (LoopLora& p : c.loop_lora) {
                 if (p.site != Config::kSiteShGate && p.site != Config::kSiteShUp) continue;
                 if (share && !p.t) p.t = share;
+                /* One shrink for the pair when the plugin grouped them: `sh_gate` leads with
+                 * R = 2 * rank over the family's consecutive A rows, `sh_up` expands only. */
+                if (p.group_n > 1 && p.group_slot > 0) p.expand_only = true;
                 p.y = w.sgu;
                 {   /* The plane the gate_up GEMM contracted, and which issue_shared_lora issues:
                      * codes for an fp8 or int8 trunk, and only for a bf16 one the float stream the

@@ -391,12 +391,20 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                         "one dtype, so this layer cannot carry a loop adapter\n", l);
         return RAD_E_UNSUPPORTED;
     }
+    /* `in_proj_a + in_proj_b` read the same bf16 plane at the same K: when the plugin marked the
+     * pair as one group, a is its leader (one `lora_shrink` with R = 2 * rank over the family's
+     * consecutive A rows, one [t_rows][2*rank] scratch) and b expands only from a's t. */
+    rad_buf g_t = RAD_BUF_NONE;                /* the leader's scratch, once declared */
     for (int si = 0; si < Config::kSites; ++si) {
         if (si == Config::kSiteOut) continue;
         rad_buf share = RAD_BUF_NONE;
         for (LoopLora& p : cfg.loop_lora) {
             if (p.site != si) continue;
             const bool ab_site = si == Config::kSiteA || si == Config::kSiteB;
+            if (p.group_n > 1 && p.group_slot > 0) {
+                p.expand_only = true;
+                p.t = g_t;
+            }
             if (ab_site && p.rotated) {
                 fprintf(stderr, "radiance: layer %d's %s is marked rotated, but that projection reads "
                                 "the bf16 plane (`{w.h.x}` above), not int8 codes in the fwht128 "
@@ -418,6 +426,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
             RAD_ARCH_TRY(declare_loop_lora(b, &p, nm.f("blk.%d.%s", l, kSiteNames[si]),
                                            ab_site ? "bf16" : in_adt));
             share = p.t;
+            if (p.group_n > 1 && p.group_slot == 0) g_t = p.t;
         }
     }
 

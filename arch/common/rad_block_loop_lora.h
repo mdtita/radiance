@@ -224,6 +224,23 @@ struct LoopLora {
      * first entry of the site keeps the shrink; the rest are marked with this. */
     bool    expand_only = false;
 
+    /* Projections that share ONE input activation and the same `k_len` -- the attention's
+     * `q_proj + k_proj + v_proj`, the delta net's `in_proj_a + in_proj_b`, the shared expert's
+     * `sh_gate + sh_up` -- read that activation through ONE `lora_shrink` instead of one a site.
+     * The block stamps the run: every member carries `group_n` (the run's size, 1 alone), and the
+     * member at `group_slot` 0 is its leader: it declares `lora_shrink` with `R = rank * group_n`
+     * and the shared scratch `[t_rows][rank * group_n]`, whose column block
+     * `[group_slot * rank, (group_slot + 1) * rank)` each member's `lora_expand` reads as its own
+     * `[rows][rank]` `t`. The summation order is `sh_plan(K, rank * group_n)`'s, a function of K
+     * and R alone and never of M or of the group's position: at K 2560 every group size from 1 to 3
+     * gives `ks = 5`, `spb = 16`, the same 16-step waves and the same partial-reduction pass a
+     * single site of R 16 gets, so each site's per-(m, j) bytes are unchanged. Both ends resolve
+     * the same `lora_shrink_wmma*` + `lora_expand_tiled` rows at every M as an ungrouped entry
+     * (the entry point's branches stay dtype/group only, libr4d/r4d_lora_bf16.hip:1086-1088); the
+     * grouping is a declare-time extent, not a new op and not an ABI field. */
+    int64_t group_n = 1;               /* sites sharing this shrink; 1 = no group */
+    int64_t group_slot = 0;            /* this site's index in the run, 0 = the leader */
+
     /* --- beyond that list, all with a default a caller may leave alone --- */
     /* `lora_expand`'s dtype is its `y` dtype, not the activation's (libr4d/r4d_rows.cpp:3022-3024:
      * "dtype is the tensor dtype name of a (shrink) or y (expand)"). Every site this feature
@@ -311,7 +328,7 @@ inline int declare_loop_lora(RadBuilder* b, LoopLora* p, const char* name, const
     if (!p->expand_only) {
         sp[n++] = RAD_RANGE("M", 1, p->t_rows);
         sp[n++] = RAD_INT("K", p->k_len);
-        sp[n++] = RAD_INT("R", p->rank);
+        sp[n++] = RAD_INT("R", p->rank * (p->group_n > 0 ? p->group_n : 1));
         sp[n++] = RAD_INT("S", 1);              /* one entry: the pass is an operand offset */
         if (group > 0) sp[n++] = RAD_INT("group", group);
         sp[n++] = RAD_STR("dtype", act_dtype);
@@ -345,7 +362,8 @@ inline int declare_loop_lora(RadBuilder* b, LoopLora* p, const char* name, const
     if (!p->t) {
         char tn[256];
         std::snprintf(tn, sizeof tn, "%s.lora_t", name ? name : "lora");
-        p->t = decl_b(b, tn, RAD_F32, { p->t_rows, p->rank });
+        p->t = decl_b(b, tn, RAD_F32,
+                      { p->t_rows, p->rank * (p->group_n > 0 ? p->group_n : 1) });
         if (!p->t) return RAD_E_INVAL;
     }
 
@@ -392,8 +410,14 @@ inline int declare_loop_lora(RadBuilder* b, LoopLora* p, const char* name, const
 inline void issue_loop_lora(RadCtx* c, const LoopLora* p, int rows, int64_t row0, RadOperand x,
                             RadOperand x_scale, RadOperand y, int pass_slot) {
     if (rows <= 0 || p->op_expand == RAD_OP_NONE) return;
+    const int64_t gn = p->group_n > 0 ? p->group_n : 1;
     const RadOperand slot = brow_slice(p->slot, row0, rows, 1);
-    const RadOperand t    = brow_slice(p->t, row0, rows, p->rank);
+    /* The leader's shrink writes the group's whole [rows][rank * group_n] slab; this entry's expand
+     * reads its own [rows][rank] column block of it. Ungrouped (group_n 1, group_slot 0) both
+     * operands are exactly what a single site always built. */
+    const RadOperand t = brow_slice(p->t, row0, rows, p->rank * gn);
+    RadOperand te = RAD_B_COL(p->t, row0 * p->rank * gn + p->group_slot * p->rank, p->rank);
+    te.rows = rows;
     /* The factor operands, each with its extent pinned to exactly the site's own block. That is
      * not a style: issue.cpp narrows dim 0 for `rows` and then the LAST dim for `cols` (:829,
      * `narrow_cols` overwrites shape[rank-1] whatever `rows` asked for), keeps the declared
@@ -410,19 +434,22 @@ inline void issue_loop_lora(RadCtx* c, const LoopLora* p, int rows, int64_t row0
      * op's own K and N where the pool is dense (rank 1, `pool3`'s fallback). */
     RadOperand a{};
     if (p->a_pitched) {
-        /* [n_sites][rank][K_pitch]: one site's padded rows, this rank's columns inside them. */
+        /* [n_sites][rank][K_pitch]: the group's consecutive sites' padded rows, this rank's
+         * columns inside them (one site alone: the shape keeps the declared row pitch). */
         a = RAD_B_COL(p->a, p->a_off + p->k_lo, p->k_len);
-        a.rows = 1;                       /* one slot: the shape keeps the declared row pitch */
+        a.rows = (int)gn;               /* group_n slots' rows, contiguous at the declared pitch */
     } else {
-        /* Flat (rank-1) pool: one site's [rank][K] block as a run of rank*k_len elements at an
-         * element offset, which is what `pool3`'s dense fallback reads at the op's K and rank
-         * (libr4d/r4d_lora_bf16.hip:749-753). A per-site rank-2 [rank][K] buffer does not fit this
-         * branch -- pinning dim 0 to rank*k_len would name more rows than it declares -- and needs
-         * the pitched form above with a leading axis. The packer ships rank-3 pools for both
-         * families, so every site takes that branch and this one is the fallback for a dense A. */
+        /* Flat (rank-1) pool: the group's consecutive sites' [rank][K] blocks as one run of
+         * group_n * rank * k_len elements at an element offset, which is what `pool3`'s dense
+         * fallback reads at the op's K and rank (libr4d/r4d_lora_bf16.hip:749-753; one site
+         * alone: group_n 1, the run the fallback always read). A per-site rank-2 [rank][K]
+         * buffer does not fit this branch -- pinning dim 0 to rank*k_len would name more rows
+         * than it declares -- and needs the pitched form above with a leading axis. The packer
+         * ships rank-3 pools for both families, so every site takes that branch and this one is
+         * the fallback for a dense A. */
         a = RAD_B(p->a);
         a.offset = p->a_off + p->k_lo;
-        a.rows   = p->rank * p->k_len;
+        a.rows   = p->rank * gn * p->k_len;
     }
     /* A coded activation is never read without its scales. `rotated` says the codes are in the
      * fwht128 basis; an E4M3 activation needs its scale operand too and is not rotated, so a scale
@@ -457,7 +484,7 @@ inline void issue_loop_lora(RadCtx* c, const LoopLora* p, int rows, int64_t row0
     sop.rows   = p->n_len;
     /* An expand-only entry shares its site's `t` and adds its own run of columns to `y`. */
     if (p->op_shrink != RAD_OP_NONE) RAD_ISSUE_N(c, p->op_shrink, rows, x, xs, slot, a, t);
-    RAD_ISSUE_N(c, p->op_expand, rows, t, slot, bop, sop, yy);
+    RAD_ISSUE_N(c, p->op_expand, rows, te, slot, bop, sop, yy);
 }
 
 inline void issue_loop_lora(RadCtx* c, const LoopLora* p, int rows, int64_t row0, RadOperand x,

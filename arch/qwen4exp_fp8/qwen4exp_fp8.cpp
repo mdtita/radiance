@@ -212,6 +212,13 @@ struct Model {
             int64_t K = 0, N = 0;           /* the container's extents, unsharded */
             int64_t a_off = 0, b_off = 0, s_off = 0;
             int    tag = -1;                /* 0..3 the attention's q, k, v, o; -1 the rest */
+            /* One shrink for the sites that read one activation at one K: `group` is the run's
+             * size (1 alone) and `group_slot` this site's index in it (0 the leader). The
+             * attention's q,k,v and the delta net's a,b are adjacent in the packer's order, so the
+             * leader's A operand spans `group` consecutive sites' rows at the family's pitch; the
+             * shared expert's gate and up are adjacent too. K is the container's, which is what
+             * decides equality -- the blocks narrow k_len from their own extents afterwards. */
+            int    group = 1, group_slot = 0;
         };
         std::vector<std::vector<Site>> sites;   /* [layer] */
         int64_t kp_core = 0, kp_coda = 0;       /* the padded row pitch of each family's `a` */
@@ -938,21 +945,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t kd = gc.n_head_k_all * gc.head_k, vd = gc.n_head_v_all * gc.head_v;
         auto sites_of = [&](int64_t l, std::vector<Model::LoopPlan::Site>& out) {
             if (is_full_attention(l, interval)) {
-                out.push_back({ g.n_embd, 2 * g.n_head_all * g.head_dim, 0, 0, 0, 0 });
-                out.push_back({ g.n_embd, g.n_head_kv_all * g.head_dim, 0, 0, 0, 1 });
-                out.push_back({ g.n_embd, g.n_head_kv_all * g.head_dim, 0, 0, 0, 2 });
+                out.push_back({ g.n_embd, 2 * g.n_head_all * g.head_dim, 0, 0, 0, 0, 3, 0 });
+                out.push_back({ g.n_embd, g.n_head_kv_all * g.head_dim, 0, 0, 0, 1, 3, 1 });
+                out.push_back({ g.n_embd, g.n_head_kv_all * g.head_dim, 0, 0, 0, 2, 3, 2 });
                 out.push_back({ g.n_head_all * g.head_dim, g.n_embd, 0, 0, 0, 3 });
             } else {
-                out.push_back({ g.n_embd, gc.n_head_v_all, 0, 0, 0, -1 });   /* in_proj_a */
-                out.push_back({ g.n_embd, gc.n_head_v_all, 0, 0, 0, -1 });   /* in_proj_b */
+                out.push_back({ g.n_embd, gc.n_head_v_all, 0, 0, 0, -1, 2, 0 }); /* in_proj_a */
+                out.push_back({ g.n_embd, gc.n_head_v_all, 0, 0, 0, -1, 2, 1 }); /* in_proj_b */
                 out.push_back({ g.n_embd, 2 * kd + vd, 0, 0, 0, -1 });       /* in_proj_qkv */
                 out.push_back({ g.n_embd, vd, 0, 0, 0, -1 });                /* in_proj_z */
                 out.push_back({ vd, g.n_embd, 0, 0, 0, -1 });                /* out_proj */
             }
             out.push_back({ g.n_embd, m.moecfg.n_expert_all, 0, 0, 0, -1 }); /* mlp.gate */
             out.push_back({ m.n_ff_shared_all, g.n_embd, 0, 0, 0, -1 });     /* shared down */
-            out.push_back({ g.n_embd, m.n_ff_shared_all, 0, 0, 0, -1 });     /* shared gate */
-            out.push_back({ g.n_embd, m.n_ff_shared_all, 0, 0, 0, -1 });     /* shared up   */
+            out.push_back({ g.n_embd, m.n_ff_shared_all, 0, 0, 0, -1, 2, 0 }); /* shared gate */
+            out.push_back({ g.n_embd, m.n_ff_shared_all, 0, 0, 0, -1, 2, 1 }); /* shared up   */
         };
         LP.sites.assign((size_t) g.n_layer, {});
         std::vector<int64_t> core_layers, coda_layers;
@@ -1463,6 +1470,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         p->a = a; p->b = bb; p->scale = sc; p->slot = m.loop.slot;
         p->a_off = t.a_off; p->b_off = t.b_off; p->s_off = t.s_off;
         p->K = t.K; p->N = t.N; p->rank = rank;
+        p->group_n = t.group; p->group_slot = t.group_slot;
         p->k_len = t.K; p->n_len = t.N;
         p->t_rows = g.max_tok;
         p->a_pitched = true;              /* every family's `a` is [n_sites][rank][K_pitch] */
