@@ -40941,7 +40941,26 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
             flush_ready();
             if (running.empty()) continue;
             int st = 0;
-            const pid_t pid = waitpid(-1, &st, 0);
+            /* One bounded wait, the Stall idiom (core/device/aql.cpp:1019): a child whose kernel
+             * wedges a queue never exits, and a blocking waitpid here froze the whole driver —
+             * `next` stopped advancing and no row was ever reaped alone (the ctest TIMEOUT 2400
+             * this replaces). The deadline is 1200 s: the documented whole run is about fifteen
+             * minutes, 900 s (tests/CMakeLists.txt:760-763), plus a third; 2400 - 1200 = 1200 s
+             * of ctest budget left for the reap, the lone retry and the summary. The killed child
+             * is reaped below as `child died: SIGKILL`, so the row lands in `again` and the lone
+             * run — the existing verdict for a row that lost a card race — decides it. */
+            constexpr double kRowStallSec = 1200.0;
+            pid_t pid = 0;
+            while ((pid = waitpid(-1, &st, WNOHANG)) == 0) {
+                const auto now = clk::now();
+                pid_t stuck = 0;
+                auto oldest = clk::time_point::max();
+                for (const Run& r : running)
+                    if (std::chrono::duration<double>(now - r.t0).count() > kRowStallSec &&
+                        r.t0 < oldest) { stuck = r.pid; oldest = r.t0; }
+                if (stuck > 0) kill(stuck, SIGKILL);
+                else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
             if (pid < 0) {
                 if (errno == EINTR) continue;
                 /* No child left to wait for: whatever is still listed goes to the lone run. */
