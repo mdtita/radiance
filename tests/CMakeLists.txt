@@ -370,6 +370,10 @@ foreach(t ${RAD_TESTS})
   if(n STREQUAL "mem_test")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
   endif()
+  # mem_layout_spec_test.cpp is registered by the glob above (like every *_test.cpp): it links
+  # ${RAD_TEST_CORE}, which compiles core/mem/kv.cpp, and takes the `fast` label at the end of this
+  # file. It pins plan_groups()'s per-rank arithmetic (state_copies, conv_slots, state_passes,
+  # checkpoint_bytes_) and needs no card, so it needs no property here.
   if(n STREQUAL "spechub_device_test")
     # The device verify rows against their host rows: on a card, so it carries the gpu label and
     # the card environment (without either it would pass having checked nothing).
