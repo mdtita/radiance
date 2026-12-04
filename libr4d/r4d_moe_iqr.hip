@@ -546,11 +546,13 @@ template <class F, uint32_t KW, uint32_t RTB, bool MAP, uint32_t NT, uint32_t TP
           bool PK = false>
 __global__ __launch_bounds__(KW * RTB * kWave) R4D_WAVES(NT > 4u ? 6 : 8)
 void moe_iqr_kernel(R4D_MOEIQR_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     moe_iqr_body<F, KW, RTB, MAP, NT, TPW, PK>(X, XS, c_0, c_1, c_2, c_3, sorted, off, Y, map, T, fy,
                                            n_expert, inv_k, x_ld, xs_ld, y_ld, mode, run_tiles,
                                            inv_ft);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_MOEIQR_PARAMS
 

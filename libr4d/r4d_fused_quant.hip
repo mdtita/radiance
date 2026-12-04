@@ -253,9 +253,11 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_fp8_kernel(R4D_RQ_PARAMS) {
 }
 template <bool WF32, bool RES, uint32_t THR, bool HI8 = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(THR) void r4dchain_rmsnorm_quant(R4D_RQ_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     rmsnorm_quant_fp8_body<WF32, RES, THR, HI8, SUB>(R4D_RQ_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_RQ_ARGS
 #undef R4D_RQ_PARAMS
@@ -322,9 +324,11 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(R4D_GQ_PARAMS) {
 }
 template <int ACT, bool ROT = false, bool I8 = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void r4dchain_gated_quant(R4D_GQ_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     gated_quant_fp8_body<ACT, ROT, I8, SUB>(gu, y, q, s, n, nkb, gu_ld, y_ld, q_ld, s_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_GQ_PARAMS
 
@@ -406,9 +410,11 @@ __global__ __launch_bounds__(1024) void gate_quant_fp8_kernel(R4D_GTQ_PARAMS) {
 }
 template <int ACT, bool I8 = false, bool ROT = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void r4dchain_gate_quant(R4D_GTQ_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     gate_quant_fp8_body<ACT, I8, ROT, SUB>(g, x, y, q, s, n, nkb, g_ld, x_ld, y_ld, q_ld, s_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_GTQ_PARAMS
 
@@ -526,7 +532,9 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     unsigned int* seq_ctrs, char* loc_pack, long loc_scale_off, int M, uint32_t n, uint32_t nkb,
     float eps, float wadd, uint32_t r_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,
     int slot_stride16, int drain, int acq, unsigned int nbw, long stage) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     __shared__ float lds[THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
     const int b = (int)blockIdx.x, nb = (int)gridDim.x;
@@ -824,7 +832,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
          * would race the next row's write. */
         __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 }  // namespace

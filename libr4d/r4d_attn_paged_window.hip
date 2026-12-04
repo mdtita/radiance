@@ -1151,17 +1151,21 @@ __global__ __launch_bounds__(kThreads) void attn_kernel(AttnArgs A) {
 }
 template <int HD, int GQA, int KV8, bool TREE = false>
 __global__ __launch_bounds__(kThreads) void r4dchain_attn_window(AttnArgs A) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     attn_body<HD, GQA, KV8, TREE>(A);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 template <int HD, int GQA>
 __global__ __launch_bounds__(kThreads) void merge_kernel(AttnArgs A) { merge_body<HD, GQA>(A); }
 template <int HD, int GQA>
 __global__ __launch_bounds__(kThreads) void r4dchain_merge_window(AttnArgs A) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     merge_body<HD, GQA>(A);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <int HD, int GQA, int KV8, bool TREE = false, bool SHARED = false, bool FWD = false>

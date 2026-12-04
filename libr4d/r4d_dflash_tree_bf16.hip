@@ -188,10 +188,12 @@ __global__ __launch_bounds__(DTR_THREADS) void r4dchain_dflash_tree(
     const r4d_u16* __restrict__ pred, const r4d_u16* __restrict__ succ,
     int* __restrict__ tok, int* __restrict__ par, int steps, int K, int R, int V, int N,
     float inv_temp, int cand_ld, int hp_ld, int out_ld, int anchor_stride) {
-  r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   r4d_dflash_tree_body(cand, unary, hp, anchor, pred, succ, tok, par, steps, K, R, V, N, inv_temp,
                        cand_ld, hp_ld, out_ld, anchor_stride);
-  r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // ============================================================== the plugin ABI entry point

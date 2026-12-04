@@ -103,9 +103,11 @@ template <uint32_t NTHR, bool F32 = false>
 __global__ __launch_bounds__(NTHR) void r4dchain_moe_gather(R4D_MG_PARAMS) {
     __shared__ int32_t s_i[kGatherSlots];
     __shared__ float   s_w[kGatherSlots];
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     gather_body<NTHR, F32>(R4D_MG_ARGS, s_i, s_w);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_MG_ARGS
 #undef R4D_MG_PARAMS

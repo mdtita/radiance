@@ -59,9 +59,11 @@ template <int ACT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads) void act_mul_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ b, uint16_t* __restrict__ y,
     uint32_t n, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, uint32_t M) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     act_mul_body<ACT>(a, b, y, n, a_ld, b_ld, y_ld, M);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // ---------------------------------------------------------------------------- seg_mean

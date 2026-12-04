@@ -507,9 +507,11 @@ void gemm_i8a8_narrow_kernel(R4D_NARROW_PARAMS) {
 template <bool Full, uint32_t NT, uint32_t MW, uint32_t FK, uint32_t SB = kBlock>
 __global__ __launch_bounds__(MW * kWave) R4D_WAVES(narrow_waves(Full, NT, MW, FK))
 void r4dchain_gemm_i8a8_narrow(R4D_NARROW_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     gemm_i8a8_narrow_body<Full, NT, MW, FK, SB>(R4D_NARROW_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_NARROW_PARAMS
 #undef R4D_NARROW_ARGS
@@ -654,9 +656,11 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
 template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
 __global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
 void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     gemm_i8_kpar_body<KW, SB, NT>(Ap, Sa, Bp, Sb, C, rows, cols, M, b_ld, sb_ld, blockIdx.x);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_I8KPAR_PARAMS
 
@@ -677,13 +681,15 @@ struct I8KparSlices {
 template <uint32_t KW, uint32_t SB, uint32_t NT, class CH>
 __global__ __launch_bounds__(KW * kWave) R4D_WAVES(6)
 void gemm_i8_kpar_multi_kernel(I8KparSlices S, uint32_t cols, uint32_t M) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     const uint32_t b = blockIdx.x;
     uint32_t s = 0, beg = 0;
     while (s + 1u < S.n && b >= S.end[s]) beg = S.end[s++];
     gemm_i8_kpar_body<KW, SB, NT>(S.w[s], S.ws[s], S.a[s], S.as[s], S.c[s], S.rows[s], cols, M,
                                   S.a_ld[s], S.sa_ld[s], b - beg);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // Sum the split-K partials into bf16 C, in fixed z order with no atomics. Latency bound, so eight

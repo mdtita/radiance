@@ -122,10 +122,12 @@ __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
 template <class CH, typename E>
 __global__ __launch_bounds__(kThreads)
 void qsa_work_kernel(QSA_WORK_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qsa_work_body<E>(k, pos, cu, state, sidx, bt, stage, page, bpos, nc, n, ratio, ring, seqs,
                      max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef QSA_WORK_PARAMS
 

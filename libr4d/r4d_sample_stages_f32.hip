@@ -158,9 +158,11 @@ __global__ __launch_bounds__(kThreads) void temp_kernel(
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_sample_temp(
     float* __restrict__ lg, const SP* __restrict__ sp, uint32_t n_vocab, uint32_t lg_ld) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     temp_body(lg, sp, n_vocab, lg_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // ---------------------------------------------------------------------------- sample_mask
@@ -656,9 +658,11 @@ __global__ __launch_bounds__(kTopkThreads) void r4dchain_sample_topk(
     int32_t* __restrict__ ci, float* __restrict__ cv, uint32_t* __restrict__ pr,
     uint32_t n_vocab, uint32_t n_cand, uint32_t lg_ld, uint32_t ci_ld, uint32_t cv_ld,
     uint32_t pr_ld, int32_t vocab_off, uint32_t pad) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     topk_body(lg, sp, ci, cv, pr, n_vocab, n_cand, lg_ld, ci_ld, cv_ld, pr_ld, vocab_off, pad);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // ---------------------------------------------------------------------------- sample_logprobs
@@ -987,9 +991,11 @@ __global__ __launch_bounds__(kThreads) void pick_kernel(
 __global__ __launch_bounds__(kThreads) void r4dchain_sample_pick(
     const int32_t* __restrict__ ci, const float* __restrict__ cv, const SP* __restrict__ sp,
     int32_t* __restrict__ tok, uint32_t n_cand, uint32_t ci_ld, uint32_t cv_ld) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     pick_body(ci, cv, sp, tok, n_cand, ci_ld, cv_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // ---------------------------------------------------------------------------- sample_merge_topk
@@ -1075,9 +1081,11 @@ __global__ __launch_bounds__(kTopkThreads) void r4dchain_sample_merge_topk(
     const uint32_t* __restrict__ gt, const SP* __restrict__ sp,
     int32_t* __restrict__ ci, float* __restrict__ cv,
     uint32_t n_in, uint32_t n_cand, uint32_t gt_ld, uint32_t ci_ld, uint32_t cv_ld, uint32_t pad) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     merge_topk_body(gt, sp, ci, cv, n_in, n_cand, gt_ld, ci_ld, cv_ld, pad);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 }  // namespace

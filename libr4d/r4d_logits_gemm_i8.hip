@@ -532,9 +532,11 @@ __global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void lm
 template <uint32_t MT, uint32_t FKB, uint32_t MH = 1, uint32_t TB = 0>
 __global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void r4dchain_lm_wmma(
     R4D_LMW_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     lm_wmma_body<MT, FKB, MH, TB>(W, A, a_ld, C, c_ld, rows, cols, w_ld, m_real);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_LMW_PARAMS
 }  // namespace

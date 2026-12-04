@@ -69,7 +69,9 @@ __global__ void r4d_ar_oneshot_2rank_exact_kernel(
     const int4* __restrict__ in4, int4* peer_base, const int4* my_base, int4* __restrict__ out4,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     int n16, int slot_stride16, int drain, int acq, unsigned int nbw, long stage) {
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
   r4d_ar_seq_take(seq_ctrs, nbw, s_seq, s_slot);   // device-resident, replay-safe
@@ -142,7 +144,7 @@ __global__ void r4d_ar_oneshot_2rank_exact_kernel(
     }
     for (; k < end; k += nt) out4[k] = vadd<T, LANES>(in4[k], ms[k]);
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // The same all-reduce with the gated residual write as its epilogue. `y` is the message: each word
@@ -161,7 +163,9 @@ __global__ void r4d_ar_hc_write_kernel(
     unsigned short* __restrict__ h, int n16, int n, int hc, long irow, long hrow,
     int slot_stride16, int drain, int acq, unsigned int nbw, long long* gate,
     unsigned int* gate_ctr, long stage) {
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
   const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
@@ -216,7 +220,7 @@ __global__ void r4d_ar_hc_write_kernel(
     r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
                          reinterpret_cast<const unsigned short*>(&r));
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // The same write with the MoE gather as its prologue. The routed experts' rows go back to token
@@ -255,7 +259,9 @@ __global__ void r4d_ar_gather_hc_write_kernel(
     unsigned short* __restrict__ h, int n16, int n, int hc, long irow, long hrow,
     int slot_stride16, int drain, int acq, unsigned int nbw, R4dArGather G,
     const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr, long stage) {
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
   __shared__ int   s_i[R4D_ARG_ROWS * R4D_ARG_SLOTS];
@@ -336,7 +342,7 @@ __global__ void r4d_ar_gather_hc_write_kernel(
     r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
                          reinterpret_cast<const unsigned short*>(&r));
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // ---- The register form of the two fused writes: every thread owns at most one word of its block
@@ -362,7 +368,9 @@ __global__ void r4d_ar_hc_write_reg_kernel(
     unsigned short* __restrict__ h, int n16, int n, int hc, long irow, long hrow,
     int slot_stride16, int drain, unsigned int nbw, long long* gate, unsigned int* gate_ctr) {
   r4d_ar_link_wake(peer_flags, nbw);
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
   __shared__ unsigned int s_seq, s_slot;
   const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
@@ -402,7 +410,7 @@ __global__ void r4d_ar_hc_write_reg_kernel(
     r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&r),
                           pre);
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // The gather's write in the register form: the LDS slot table as r4d_ar_gather_hc_write_kernel
@@ -415,7 +423,9 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
     int slot_stride16, int drain, unsigned int nbw, R4dArGather G, long long* gate,
     unsigned int* gate_ctr) {
   r4d_ar_link_wake(peer_flags, nbw);
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
   __shared__ int   s_i[R4D_ARG_ROWS * R4D_ARG_SLOTS];
@@ -480,7 +490,7 @@ __global__ void r4d_ar_gather_hc_write_reg_kernel(
     r4d_ar_hc_write_apply(h, row, i0, n, hc, hrow, reinterpret_cast<const unsigned short*>(&r),
                           pre);
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // ---- The coded form of the two fused writes: the push carries ~12.1 bits a bf16 value instead of
@@ -604,7 +614,9 @@ __global__ void r4d_ar_hc_write_coded_kernel(
     unsigned short* __restrict__ h, int n16, int n, int hc, long irow, long hrow,
     int slot_stride16, int drain, int acq, unsigned int nbw, R4dArGather G,
     const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr) {
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
   __shared__ int   s_i[R4D_ARG_ROWS * R4D_ARG_SLOTS];
@@ -693,7 +705,7 @@ __global__ void r4d_ar_hc_write_coded_kernel(
     r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
                          reinterpret_cast<const unsigned short*>(&r));
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // ---- The staged coded form: r4d_ar_hc_write_coded_kernel with its block's chunks cut into `S`
@@ -719,7 +731,9 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
     unsigned short* __restrict__ h, int n16, int n, int hc, long irow, long hrow,
     int slot_stride16, int drain, int acq, unsigned int nbw, R4dArGather G,
     const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr, int S) {
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seqv[R4D_ARC_STAGES_MAX], s_slot;
   __shared__ int   s_i[R4D_ARG_ROWS * R4D_ARG_SLOTS];
@@ -839,7 +853,7 @@ __global__ void r4d_ar_hc_write_coded_staged_kernel(
     publish(j, hck);
   }
   fold(S - 1);
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 /* Parts a block of the staged coded form takes, 0 for the single-phase coded kernel. A coded launch

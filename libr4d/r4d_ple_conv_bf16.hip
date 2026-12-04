@@ -354,11 +354,13 @@ void sconv_res_w4_vec8_kernel(
     uint32_t xld, uint32_t rld, uint32_t yld, uint32_t wld,
     long long cs_slot, long long cs_ch, long long cs_tok, long long state_len,
     const uint16_t* __restrict__ dyn, uint32_t dld, uint32_t hch, float sdiv) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     sconv_res_w4_vec8_body<HAS_DYN, HAS_RESID>(
         x, w, cs, cu, resid, sidx, hini, nacc, y, n,
         xld, rld, yld, wld, cs_slot, cs_ch, cs_tok, state_len, dyn, dld, hch, sdiv);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* The kernel around the body, whose blocks return where their work ends: CH `r4dchain` is the
@@ -366,11 +368,13 @@ void sconv_res_w4_vec8_kernel(
 template <bool SILU, bool SCONV, class CH>
 __global__ __launch_bounds__(kPcThreads)
 void ple_conv_kernel(PLE_CONV_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ple_conv_body<SILU, SCONV>(x, w, cs, cu, resid, sidx, hini, nacc, y, bias, n, wid, dil, hist,
                                xld, rld, yld, wld, cs_slot, cs_ch, cs_tok, state_len, dyn, dld,
                                hch, sdiv);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef PLE_CONV_PARAMS
 

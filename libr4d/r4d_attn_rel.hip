@@ -702,9 +702,11 @@ __device__ __forceinline__ void rel_dec_body(RelArgs A) {
 
 template <bool I8, class CH>
 __global__ __launch_bounds__(kThr) void rel_dec_kernel(RelArgs A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     rel_dec_body<I8>(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 __device__ __forceinline__ void rel_merge_body(RelArgs A) {
@@ -776,9 +778,11 @@ __device__ __forceinline__ void rel_merge_body(RelArgs A) {
 
 template <class CH>
 __global__ __launch_bounds__(kThr) void rel_merge_kernel(RelArgs A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     rel_merge_body(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ---- Fast Path B: WMMA Prefill (256 threads / 8 waves, BQ=128, 1 query head per block) ------ */
@@ -1709,9 +1713,11 @@ __device__ __forceinline__ void rel_vfy_body(RelArgs A) {
 /* Grid (sequences, KV heads, splits); see rel_vfy_body. */
 template <bool I8, bool DR16, int Cols, class CH>
 __global__ __launch_bounds__(kVfyThreads<Cols>, 1) void rel_vfy_kernel(RelArgs A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     rel_vfy_body<I8, DR16, Cols>(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ---- Direct packed verify (RADIANCE_REL_VARIANT >= 1): the compact kernel's job without LDS ------
@@ -2083,9 +2089,11 @@ __device__ __forceinline__ void rel_dir_body(RelArgs A) {
 
 template <class CH>
 __global__ __launch_bounds__(kDirThreads) void rel_dir_kernel(RelArgs A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     rel_dir_body(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 static inline int64_t rel_scratch_bytes() {

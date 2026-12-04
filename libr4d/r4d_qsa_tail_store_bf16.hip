@@ -69,10 +69,12 @@ __device__ __forceinline__ void qsa_tail_store_body(QSA_TAIL_STORE_PARAMS) {
 template <class CH, typename E>
 __global__ __launch_bounds__(kThreads)
 void qsa_tail_store_kernel(QSA_TAIL_STORE_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qsa_tail_store_body<E>(k, pos, cu, sidx, state, T, n, ring, seqs, slots, k_ld, s_slot, s_row,
                            sidx_ld);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef QSA_TAIL_STORE_PARAMS
 

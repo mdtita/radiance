@@ -195,9 +195,11 @@ __global__ __launch_bounds__(kDownThr) void loop_ctl_down_kernel(
     const uint16_t* __restrict__ msg, long long msg_ld,
     const uint16_t* __restrict__ w_dx, long long wdx_ld,
     float* __restrict__ scratch, int n, int rank, float eps) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     loop_ctl_down_body<VEC8>(x, x_ld, msg, msg_ld, w_dx, wdx_ld, scratch, n, rank, eps);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ---- loop_ctl: Kernel 2 (gain/forget projections + tanh + blend) ---------------------------- */
@@ -275,9 +277,11 @@ __global__ __launch_bounds__(kApplyThr) void loop_ctl_apply_kernel(
     const float* __restrict__ scratch,
     uint16_t* __restrict__ y, long long y_ld,
     int n, int rank) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     loop_ctl_apply_body<VEC64>(x, x_ld, msg, msg_ld, wg, wg_ld, wf, wf_ld, scratch, y, y_ld, n, rank);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ---- loop_ctl_blend: prefill elementwise fusion --------------------------------------------- */
@@ -290,7 +294,9 @@ __global__ __launch_bounds__(256) void loop_ctl_blend_kernel(
     const uint16_t* __restrict__ fp, long long fp_ld,
     uint16_t* __restrict__ y, long long y_ld,
     long long M, int n) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     if constexpr (VEC8) {
         const int c8 = (int)(blockIdx.x * 256u + threadIdx.x) * 8;
         if (c8 < n) {
@@ -329,7 +335,7 @@ __global__ __launch_bounds__(256) void loop_ctl_blend_kernel(
             }
         }
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ---- plane_copy: row-count-guided copy for [M, n] and [1, MT, n] planes --------------------- */
@@ -339,7 +345,9 @@ __global__ __launch_bounds__(256) void plane_copy_kernel(
     const uint16_t* __restrict__ src, long long s_ld,
     uint16_t* __restrict__ dst, long long d_ld,
     long long M, int n) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     if constexpr (VEC8) {
         const int c8 = (int)(blockIdx.x * 256u + threadIdx.x) * 8;
         if (c8 < n) {
@@ -355,7 +363,7 @@ __global__ __launch_bounds__(256) void plane_copy_kernel(
                 dst[m * d_ld + c] = src[m * s_ld + c];
         }
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 bool plane_view(const RadTensor* t, long long n, long long* rows_out, long long* ld_out) {
@@ -474,10 +482,12 @@ __global__ __launch_bounds__(32) void kv_clip_norm_store_kernel(
     void* __restrict__ kv, long long kv_s0, long long kv_s1, long long kv_s2,
     long long T, uint32_t head_dim, uint32_t n_blocks, uint32_t block_size,
     float threshold, float eps) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     kv_clip_norm_store_body<KV_I8, MAX_E>(k, k_ld, v, v_ld, slot, kv, kv_s0, kv_s1, kv_s2,
                                           T, head_dim, n_blocks, block_size, threshold, eps);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ---- qr_l2_clip: fused Q and R per-group L2 clip with optional position tau ----------------- */
@@ -553,10 +563,12 @@ __global__ __launch_bounds__(32) void qr_l2_clip_kernel(
     const int32_t* __restrict__ pos,
     long long T, int gq_cnt, int gq_sz, float thrq, int gr_sz, float thrr,
     float inv_floor, float alpha) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qr_l2_clip_body(xq, xq_ld, wq, xr, xr_ld, wr, yq, yq_ld, yr, yr_ld, pos,
                     T, gq_cnt, gq_sz, thrq, gr_sz, thrr, inv_floor, alpha);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ---- attn_res_mix3 / attn_res_mix4: multi-output AttnRes sharing states & cur reads --------- */
@@ -1010,23 +1022,29 @@ __device__ __forceinline__ void attn_res_multi_vec8_body(MultiMixArgs<NQ> A) {
 
 template <int NQ, class CH>
 __global__ __launch_bounds__(kMixThr) void attn_res_multi_vec8_kernel(MultiMixArgs<NQ> A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     attn_res_multi_vec8_body<NQ>(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <int NQ, class CH>
 __global__ __launch_bounds__(kMixThr) void attn_res_multi_fast_kernel(MultiMixArgs<NQ> A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     attn_res_multi_fast_body<NQ>(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <int NQ, class CH>
 __global__ __launch_bounds__(kMixThr) void attn_res_multi_gen_kernel(MultiMixArgs<NQ> A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     attn_res_multi_gen_body<NQ>(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 bool ink_vec_1d(const RadTensor* t, long long n, uint32_t expected_dt, int allow_bf16_or_f32) {

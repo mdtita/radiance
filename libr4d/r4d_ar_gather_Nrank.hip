@@ -177,10 +177,12 @@ __global__ void r4dchain_ar_gather_wide(
     unsigned int* __restrict__ my_flags, unsigned int* __restrict__ seq_ctrs,
     int n16, int slot_stride16, int rank, int row16, int dp16, int sp16, int drain, int acq,
     int pub, long long* gate, unsigned int* gate_ctr) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     r4d_ar_gather_wide_body<WS>(in4, peers, my_base, out4, my_flags, seq_ctrs, n16, slot_stride16,
                                 rank, row16, dp16, sp16, drain, acq, pub, gate, gate_ctr);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // --- host side ---

@@ -227,9 +227,11 @@ __global__ __launch_bounds__(HD) void qkv_norm_rope_kernel(R4D_QNR_PARAMS) {
 }
 template <uint32_t HD, bool WF32, bool VK, int KV>
 __global__ __launch_bounds__(HD) void r4dchain_qkv_norm_rope(R4D_QNR_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qkv_norm_rope_body<HD, WF32, VK, KV>(R4D_QNR_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_QNR_ARGS
 #undef R4D_QNR_PARAMS

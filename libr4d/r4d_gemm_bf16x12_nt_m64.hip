@@ -117,7 +117,9 @@ __device__ __forceinline__ void r4d_gemm_bf16x12_nt_m64_body(
     const unsigned char* __restrict__ D, const unsigned char* __restrict__ E,
     const unsigned char* __restrict__ ESC, __hip_bfloat16* __restrict__ C,
     int M, int K, int N, int WV, int SK) {
-  if (CHAIN) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CHAIN && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   extern __shared__ float red[];              // WV*SK*256 floats: one 16x16 tile per (column, split)
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
   const int col_local = wave / SK, ksplit = wave % SK;
@@ -221,7 +223,7 @@ __device__ __forceinline__ void r4d_gemm_bf16x12_nt_m64_body(
       if (n < N && m < M) C[(size_t)m * N + n] = (__hip_bfloat16)v;
     }
   }
-  if (CHAIN) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 template <int MT, bool PRE>

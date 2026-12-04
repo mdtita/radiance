@@ -65,7 +65,9 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, R4DArShardOff<WS> sh,
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr, int pieces_arg, long long* tl_all) {
-  if (CHAIN) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CHAIN && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   constexpr int NPEERS = WS - 1;
   const int pieces = PIECED ? pieces_arg : 1;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
@@ -216,7 +218,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_wide_exact_body(
   }
 #undef R4D_TS_OFF
 #undef R4D_TS_LEN
-  if (CHAIN) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // ---- the coded form: both pushes carry ~12.2 bits a bf16 value instead of 16, losslessly
@@ -304,7 +306,9 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
     int4* __restrict__ out4, unsigned int* __restrict__ seq_ctrs, int n16,
     int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
-  if (CHAIN) r4d_chain_wait_vec();
+  R4dChainRec rec{};
+  const bool found = CHAIN && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait_vec(rec);
   constexpr int NPEERS = WS - 1;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
@@ -378,7 +382,7 @@ __device__ __forceinline__ void r4d_ar_twoshot_coded_body(
       if (valid) dst[k] = v;
     }
   }
-  if (CHAIN) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 #define R4D_ARTS_PARAMS const int4* __restrict__ in4, R4DArWidePeers<int4, WS - 1> peers,       \

@@ -208,9 +208,11 @@ __device__ __forceinline__ void attn_res_fast_body(Args A) {
 
 template <class CH>
 __global__ __launch_bounds__(kThr) void attn_res_fast_kernel(Args A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     attn_res_fast_body(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 __device__ __forceinline__ void attn_res_vec8_body(Args A) {
@@ -373,9 +375,11 @@ __device__ __forceinline__ void attn_res_vec8_body(Args A) {
 
 template <class CH>
 __global__ __launch_bounds__(kThr) void attn_res_vec8_kernel(Args A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     attn_res_vec8_body(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 __device__ float block_sum_dpp(float v, float* red) {
@@ -456,9 +460,11 @@ __device__ __forceinline__ void attn_res_general_body(Args A) {
 
 template <class CH>
 __global__ __launch_bounds__(kThr) void attn_res_kernel(Args A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     attn_res_general_body(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 }  // namespace r4d_attn_res

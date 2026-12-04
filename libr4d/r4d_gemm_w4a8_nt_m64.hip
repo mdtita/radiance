@@ -104,7 +104,9 @@ __device__ __forceinline__ void r4d_gemm_w4a8_nt_m64_body(
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
     const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C,
     int M, int K, int N, int WV, int SK) {
-  if (CHAIN) r4d_chain_wait_vec();
+  R4dChainRec rec{};
+  const bool found = CHAIN && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait_vec(rec);
   extern __shared__ float red[];
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
   const int col_local = wave / SK, ksplit = wave % SK;
@@ -256,7 +258,7 @@ __device__ __forceinline__ void r4d_gemm_w4a8_nt_m64_body(
       if (n < N && m < M) C[(size_t)m * N + n] = (__hip_bfloat16)(v * Ascale[m] * 0.0625f);
     }
   }
-  if (CHAIN) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 #define R4D_W4A8_PARAMS const signed char* __restrict__ A, const float* __restrict__ Ascale, \

@@ -95,9 +95,11 @@ template <int R, int C, int U, class CH = R4dUnchained, bool WBF16 = false>
 __global__ void __launch_bounds__(128)
     gemm_nt_f32_tile_kernel(const uint16_t* x, const void* w, float* y, long xp, long wp, long yp,
                             int m, int n, int k) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     gemm_nt_f32_tile_body<R, C, U, WBF16>(x, w, y, xp, wp, yp, m, n, k);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <int R, int C, int U = 1, bool WBF16 = false>
@@ -319,12 +321,14 @@ __global__ void __launch_bounds__(128)
     router_sigmoid_wave_kernel(const float* logits, const float* bias, int* ids, float* weights,
                                long lp, long bp, long ip, long wp, int m, int ne, int k, int norm,
                                float factor) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const int lane = threadIdx.x & 31, r = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r < m)
         (void)router_sigmoid_row<OWN>(logits, bias, ids, weights, lp, bp, ip, wp, r, ne, k, norm,
                                       factor, lane);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 // router_sigmoid_topk, then moe_scatter over its ids, then the `fill` of an ungated shared arm's
 // gate with 1, in one workgroup. Rows wrap over the NW waves; each leaves its slots in the sort's
@@ -338,7 +342,9 @@ __global__ void __launch_bounds__(NW * 32)
                                   int32_t* inv, long lp, long bp, long ip, long wp, long gp, int m,
                                   int ne, int n_local, int k, int norm, float factor, int base,
                                   r4d_moesort::Protect prot) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     __shared__ r4d_moesort::ScatterLds<NW> sl;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     for (int e = threadIdx.x; e < n_local; e += (int)(NW * 32)) sl.cnt[e] = 0;
@@ -354,7 +360,7 @@ __global__ void __launch_bounds__(NW * 32)
     lds_barrier();
     r4d_moesort::scatter_small_place<NW, INV>(sorted, off, cnt, (uint32_t)(m * k),
                                               (uint32_t)n_local, sl, inv);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 int router_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4) return RAD_E_INVAL;

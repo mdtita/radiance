@@ -341,10 +341,12 @@ __device__ __forceinline__ void qsa_score_mx_body(QSA_SCORE_MX_PARAMS) {
 template <int HEADS, class CH>
 __global__ __launch_bounds__(kMxWaves * kWave)
 void qsa_score_mx_kernel(QSA_SCORE_MX_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qsa_score_mx_body<HEADS>(q, bk, bt, cu, nc, out, M, nb, nseq, tpw, q_ld, bk_ld, bt_ld, out_ld,
                              vec);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef QSA_SCORE_MX_PARAMS
 

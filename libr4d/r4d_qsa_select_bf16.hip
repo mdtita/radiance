@@ -301,10 +301,12 @@ __device__ __forceinline__ void qsa_select_body(QSA_SELECT_PARAMS) {
 template <bool Signed, class CH>
 __global__ __launch_bounds__(kThreads)
 void qsa_select_kernel(QSA_SELECT_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qsa_select_body<Signed>(score, bt, nc, pos, cu, sel, nsel, seqused, nb, topk, ratio, nseq, s_ld,
                             t_ld, o_ld, cap);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef QSA_SELECT_PARAMS
 
@@ -1021,10 +1023,12 @@ __device__ __forceinline__ void qsa_local_body(QSA_LOCAL_PARAMS) {
  * chained form (r4d_chain.h). */
 template <bool Signed, int LT, class CH>
 __global__ __launch_bounds__(LT) void qsa_local_kernel(QSA_LOCAL_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qsa_local_body<Signed, LT>(score, bt, nc, pos, cu, ck, ci, cc, nb, topk, ratio, nseq, s_ld,
                                t_ld, chunk);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef QSA_LOCAL_PARAMS
 
@@ -1038,7 +1042,9 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
     int32_t* __restrict__ sel, int32_t* __restrict__ nsel, int32_t* __restrict__ seqused,
     int nb, int topk, int ratio, int nseq, int t_ld, int o_ld, int nchunk) {
     /* CH `r4dchain` is the chained form (r4d_chain.h): no block or thread returns before the end. */
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
 
     constexpr int NT = kMergeThreads;
     __shared__ uint32_t hist[kBins], suf[kBins], wsum[NT / kWave];
@@ -1148,7 +1154,7 @@ __global__ __launch_bounds__(kMergeThreads) void qsa_merge_kernel(
                                    : (out - 1) * (uint32_t)ratio + (uint32_t)(p % ratio) + 1u);
         seqused[m] = su;
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 }  // namespace
 

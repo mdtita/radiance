@@ -356,7 +356,9 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
     int4* peer_base, const int4* my_base, unsigned int* peer_flags, unsigned int* my_flags,
     unsigned int* seq_ctrs, int M, uint32_t n, float eps, float wadd, uint32_t r_ld, uint32_t y_ld,
     int slot_stride16, int drain, int acq, unsigned int nbw, long stage) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     extern __shared__ uint16_t ybuf[];
     __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
     __shared__ unsigned int s_seq, s_slot;
@@ -423,7 +425,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
             wadd, s1, ybuf, l2, lm);
         __syncthreads();   /* the planes and ybuf are re-used by the next row this block owns */
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -674,9 +676,11 @@ __global__ __launch_bounds__(1024) void ar_rmsnorm_quant_i8_tail_kernel(R4D_ARQ8
 }
 template <bool WF32, bool RES, bool POST, bool SCL, uint32_t EPT, int WS>
 __global__ __launch_bounds__(1024) void r4dchain_ar_rmsnorm_quant_i8_tail(R4D_ARQ8T_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ar_rmsnorm_quant_i8_tail_body<WF32, RES, POST, SCL, EPT, WS>(R4D_ARQ8T_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_ARQ8T_ARGS
 #undef R4D_ARQ8T_PARAMS
@@ -885,9 +889,11 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_sp_kernel(R4D_ARQ8S_P
 }
 template <uint32_t EPT, uint32_t THR, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_rmsnorm_quant_i8_sp(R4D_ARQ8S_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     ar_rmsnorm_quant_i8_sp_body<EPT, THR, WS>(R4D_ARQ8S_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_ARQ8S_ARGS
 #undef R4D_ARQ8S_PARAMS

@@ -30,32 +30,59 @@
 struct r4dchain     { static constexpr bool on = true; };
 struct R4dUnchained { static constexpr bool on = false; };
 
-#if !defined(__HIP__)
-/* The host SIMT emulator (tests/r4d_emu) compiles some of these sources as C++: no engine record
- * ever reaches a launch there, so a chained form is its plain form. */
-__device__ __forceinline__ void r4d_chain_wait() {}
-__device__ __forceinline__ void r4d_chain_wait_vec() {}
-__device__ __forceinline__ void r4d_chain_done() {}
-#else
-
+/* What the engine writes at RAD_CHAIN_KARG_OFF of the kernel's argument slot (abi/rad_abi.h). */
 struct R4dChainRec {
     unsigned long long  magic, target;
     unsigned long long* ctr;
     unsigned long long  check;
 };
 
-// The record, or null where it is not the engine's. Read from the argument segment (scalar loads)
-// at both ends of the kernel, so nothing is held across the body: a register-heavy body (the
-// split-KV decode attention) would otherwise pay for the pointer.
+#if !defined(__HIP__)
+/* The host SIMT emulator (tests/r4d_emu) compiles some of these sources as C++: no engine record
+ * ever reaches a launch there, so a chained form is its plain form. */
+__device__ __forceinline__ bool r4d_chain_load(R4dChainRec*) { return false; }
+__device__ __forceinline__ void r4d_chain_wait() {}
+__device__ __forceinline__ void r4d_chain_wait(const R4dChainRec&) {}
+__device__ __forceinline__ void r4d_chain_wait_vec() {}
+__device__ __forceinline__ void r4d_chain_wait_vec(const R4dChainRec&) {}
+__device__ __forceinline__ void r4d_chain_done() {}
+__device__ __forceinline__ void r4d_chain_done(const R4dChainRec&) {}
+#else
+
+/* The record's own check: magic ^ target ^ ctr ^ RAD_CHAIN_CHECK (abi/rad_abi.h). One copy of the
+ * arithmetic for both forms below, so the two cannot drift. */
+__device__ __forceinline__ bool r4d_chain_ok(unsigned long long magic, unsigned long long target,
+                                             unsigned long long ctr, unsigned long long check) {
+    return magic == RAD_CHAIN_MAGIC && check == (magic ^ target ^ ctr ^ RAD_CHAIN_CHECK);
+}
+
+/* The record, or null where it is not the engine's. Read from the argument segment (scalar loads)
+ * for a kernel that does not hold one across its body (see r4d_chain_load). */
 __device__ __forceinline__ const R4dChainRec* r4d_chain_rec() {
     const R4dChainRec* r = (const R4dChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
                                                 RAD_CHAIN_KARG_OFF);
+    return r4d_chain_ok(r->magic, r->target, (unsigned long long)(uintptr_t)r->ctr, r->check)
+               ? r : nullptr;
+}
+
+/* The same validation with the record left in the caller's registers instead of a pointer into the
+ * argument segment. The host writes the slot once per dispatch and does not touch it again until
+ * the ring laps, so every field keeps the value it had at the read: a kernel that waits and then
+ * completes reads the segment once here where r4d_chain_rec() + r4d_chain_wait() +
+ * r4d_chain_done() read it three times, and on a card whose kernel arguments sit in pinned host
+ * memory (a PCI BAR smaller than its VRAM) each of those reads crosses the link.
+ * True means the slot carries a record to honour; false means run plain, and `out` is untouched. */
+__device__ __forceinline__ bool r4d_chain_load(R4dChainRec* out) {
+    const R4dChainRec* r = (const R4dChainRec*)((const char*)__builtin_amdgcn_kernarg_segment_ptr() +
+                                                RAD_CHAIN_KARG_OFF);
     const unsigned long long magic = r->magic, target = r->target, check = r->check;
-    const unsigned long long* ctr = r->ctr;
-    if (magic != RAD_CHAIN_MAGIC ||
-        check != (magic ^ target ^ (unsigned long long)(uintptr_t)ctr ^ RAD_CHAIN_CHECK))
-        return nullptr;
-    return r;
+    const unsigned long long ctr = (unsigned long long)(uintptr_t)r->ctr;
+    if (!r4d_chain_ok(magic, target, ctr, check)) return false;
+    out->magic = magic;
+    out->target = target;
+    out->ctr   = r->ctr;
+    out->check = check;
+    return true;
 }
 
 // Before the first read of an operand: one lane waits for the counter to reach the target.
@@ -96,13 +123,13 @@ __device__ __forceinline__ void r4d_chain_acquire(bool scalar = true) {
 #define R4D_CHAIN_MID 4
 #endif
 // The wait itself; `Scalar` false leaves the scalar data cache alone (see r4d_chain_wait_vec).
+// The record comes from r4d_chain_load: the same lane test, the same backoff schedule spinning on
+// `ctr` against `target`, the same barrier and acquire.
 template <bool Scalar>
-__device__ __forceinline__ void r4d_chain_wait_impl() {
-    const R4dChainRec* r = r4d_chain_rec();
-    if (!r) return;
+__device__ __forceinline__ void r4d_chain_wait_impl(const R4dChainRec& r) {
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
-        const unsigned long long target = r->target;
-        unsigned long long* ctr = r->ctr;
+        const unsigned long long target = r.target;
+        unsigned long long* ctr = r.ctr;
         const unsigned nblk = gridDim.x * gridDim.y * gridDim.z;
         int n = 0;
         while (__hip_atomic_load(ctr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
@@ -122,12 +149,22 @@ __device__ __forceinline__ void r4d_chain_wait_impl() {
     r4d_chain_acquire(Scalar);
 }
 
+// The wait for a kernel that holds no record across its body: reads the segment itself.
+template <bool Scalar>
+__device__ __forceinline__ void r4d_chain_wait_impl() {
+    R4dChainRec r{};
+    if (!r4d_chain_load(&r)) return;
+    r4d_chain_wait_impl<Scalar>(r);
+}
+
 // The wait every kernel uses unless it has been shown not to need the scalar half of the acquire.
 #ifdef R4D_CHAIN_SURVEY_NO_SCALAR
 // Audit builds only (tests/chain_scalar_audit.py): every wait skips the instruction, so the audit
 // lists the kernels that do scalar loads behind it.
+__device__ __forceinline__ void r4d_chain_wait(const R4dChainRec& r) { r4d_chain_wait_impl<false>(r); }
 __device__ __forceinline__ void r4d_chain_wait() { r4d_chain_wait_impl<false>(); }
 #else
+__device__ __forceinline__ void r4d_chain_wait(const R4dChainRec& r) { r4d_chain_wait_impl<true>(r); }
 __device__ __forceinline__ void r4d_chain_wait() { r4d_chain_wait_impl<true>(); }
 #endif
 
@@ -139,19 +176,26 @@ __device__ __forceinline__ void r4d_chain_wait() { r4d_chain_wait_impl<true>(); 
 // compiles every unit and fails on a kernel that skips the instruction and has one, and
 // R4D_CHAIN_SCINV_ALWAYS builds the library with the instruction behind every wait again.
 #ifdef R4D_CHAIN_SCINV_ALWAYS
+__device__ __forceinline__ void r4d_chain_wait_vec(const R4dChainRec& r) { r4d_chain_wait_impl<true>(r); }
 __device__ __forceinline__ void r4d_chain_wait_vec() { r4d_chain_wait_impl<true>(); }
 #else
+__device__ __forceinline__ void r4d_chain_wait_vec(const R4dChainRec& r) { r4d_chain_wait_impl<false>(r); }
 __device__ __forceinline__ void r4d_chain_wait_vec() { r4d_chain_wait_impl<false>(); }
 #endif
 
 // After the block's last write: release, then one add a block.
-__device__ __forceinline__ void r4d_chain_done() {
-    const R4dChainRec* r = r4d_chain_rec();
-    if (!r) return;
+__device__ __forceinline__ void r4d_chain_done(const R4dChainRec& r) {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     __syncthreads();
     if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)
-        __hip_atomic_fetch_add(r->ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_fetch_add(r.ctr, 1ull, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
+// The completion for a kernel that holds no record across its body: reads the segment itself.
+__device__ __forceinline__ void r4d_chain_done() {
+    R4dChainRec r{};
+    if (!r4d_chain_load(&r)) return;
+    r4d_chain_done(r);
 }
 #endif  /* __HIP__ */
 

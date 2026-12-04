@@ -38,7 +38,9 @@ struct Args {
  * after its last write; no block returns early. */
 template <class CH>
 __global__ __launch_bounds__(kThr) void situ_kernel(Args A) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const long long r = blockIdx.x;
     const uint16_t* g = A.gu + r * A.gu_rs;
     uint16_t* yr = A.y + r * A.y_rs;
@@ -48,7 +50,7 @@ __global__ __launch_bounds__(kThr) void situ_kernel(Args A) {
         const float ua = A.ucap > 0.0f ? A.ucap * tanhf(uv / A.ucap) : uv;
         yr[i] = tobf(ga * (1.0f / (1.0f + expf(-gv))) * ua);
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 }  // namespace r4d_situ

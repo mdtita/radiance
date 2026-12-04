@@ -84,9 +84,11 @@ __global__ __launch_bounds__(kL2Wave) void l2_clip_wave_kernel(
     const uint16_t* __restrict__ x, long long xld, const uint16_t* __restrict__ w,
     const int32_t* __restrict__ pos, uint16_t* __restrict__ y, long long yld,
     long long g, long long rows, float thr, float flr, float alpha) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     l2_clip_wave_body(x, xld, w, pos, y, yld, g, rows, thr, flr, alpha);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 }  // namespace

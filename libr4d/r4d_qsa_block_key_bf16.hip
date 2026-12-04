@@ -131,10 +131,12 @@ __device__ __forceinline__ void qsa_block_key_body(QSA_BLOCK_KEY_PARAMS) {
 template <class CH>
 __global__ __launch_bounds__(kMaxN)
 void qsa_block_key_kernel(QSA_BLOCK_KEY_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qsa_block_key_body(k, w, page, bpos, out, n, ratio, rot, eps, wadd, theta, rscale, pos0, k_ld,
                        o_ld, mode, s0, s1, s2, bstep, mc, yarn);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef QSA_BLOCK_KEY_PARAMS
 

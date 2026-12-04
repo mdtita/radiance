@@ -95,9 +95,11 @@ __global__ __launch_bounds__(kThreads) void embed_lookup_kernel(R4D_EL_PARAMS) {
     embed_lookup_body(tok, wte, x, n_embd, n_vocab, vocab_off, x_ld, mult);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_embed_lookup(R4D_EL_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     embed_lookup_body(tok, wte, x, n_embd, n_vocab, vocab_off, x_ld, mult);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_EL_PARAMS
 
@@ -180,9 +182,11 @@ __global__ __launch_bounds__(kThreads) void gather_rows_kernel(R4D_GR_PARAMS) {
     gather_rows_body(x, idx, y, n, src_rows, x_ld, y_ld);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_gather_rows(R4D_GR_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     gather_rows_body(x, idx, y, n, src_rows, x_ld, y_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_GR_PARAMS
 
@@ -270,9 +274,11 @@ __global__ __launch_bounds__(THR) void rmsnorm_kernel(R4D_RN_PARAMS) {
 }
 template <bool WF32, uint32_t THR, typename TX = uint16_t>
 __global__ __launch_bounds__(THR) void r4dchain_rmsnorm(R4D_RN_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     rmsnorm_body<WF32, THR, TX>(x, w, y, n, eps, wadd, mult, x_ld, y_ld, M);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_RN_PARAMS
 
@@ -325,9 +331,11 @@ __global__ __launch_bounds__(THR) void add_rmsnorm_kernel(R4D_ARN_PARAMS) {
 }
 template <bool WF32, uint32_t THR>
 __global__ __launch_bounds__(THR) void r4dchain_add_rmsnorm(R4D_ARN_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     add_rmsnorm_body<WF32, THR>(x, a, w, y, n, eps, wadd, mult, x_ld, a_ld, y_ld, M);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_ARN_PARAMS
 
@@ -378,9 +386,11 @@ __global__ __launch_bounds__(kThreads) void binary_kernel(R4D_BIN_PARAMS) {
     binary_body(a, b, y, n, a_ld, b_ld, y_ld, mul, b_step, div);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_binary(R4D_BIN_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     binary_body(a, b, y, n, a_ld, b_ld, y_ld, mul, b_step, div);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_BIN_PARAMS
 
@@ -474,9 +484,11 @@ __global__ __launch_bounds__(kThreads) void sigmoid_kernel(R4D_SIG_PARAMS) {
     sigmoid_body(x, y, n, x_ld, y_ld);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_sigmoid(R4D_SIG_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     sigmoid_body(x, y, n, x_ld, y_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_SIG_PARAMS
 
@@ -512,24 +524,28 @@ __global__ __launch_bounds__(kThreads) void logit_softcap_kernel_f32(
 __global__ __launch_bounds__(kThreads) void r4dchain_logit_softcap(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ y,
     uint32_t n, float cap, uint32_t x_ld, uint32_t y_ld) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     const uint32_t m = blockIdx.x;
     const uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
     uint16_t* __restrict__ yr = y + (size_t)m * y_ld;
     for (uint32_t i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads)
         yr[i] = f32_to_bf16(cap * tanhf(bf16_to_f32(xr[i]) / cap));
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_logit_softcap_f32(
     const float* __restrict__ x, float* __restrict__ y,
     uint32_t n, float cap, uint32_t x_ld, uint32_t y_ld) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     const uint32_t m = blockIdx.x;
     const float* __restrict__ xr = x + (size_t)m * x_ld;
     float* __restrict__ yr = y + (size_t)m * y_ld;
     for (uint32_t i = blockIdx.y * kThreads + threadIdx.x; i < n; i += gridDim.y * kThreads)
         yr[i] = cap * tanhf(xr[i] / cap);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* Blocks per softcap row: eight elements a thread, at most 64 blocks. */
@@ -627,9 +643,11 @@ __global__ __launch_bounds__(kThreads) void silu_mul_kernel(R4D_SM_PARAMS) {
     silu_mul_body(gu, y, n, gu_ld, y_ld);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_silu_mul(R4D_SM_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     silu_mul_body(gu, y, n, gu_ld, y_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_SM_PARAMS
 
@@ -656,9 +674,11 @@ __global__ __launch_bounds__(kThreads) void gelu_mul_kernel(R4D_GM_PARAMS) {
     gelu_mul_body(gu, y, n, gu_ld, y_ld);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_gelu_mul(R4D_GM_PARAMS) {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     gelu_mul_body(gu, y, n, gu_ld, y_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_GM_PARAMS
 
@@ -744,9 +764,11 @@ __global__ __launch_bounds__(kThreads) void rope_kernel(R4D_ROPE_PARAMS) {
     rope_body(R4D_ROPE_ARGS);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_rope(R4D_ROPE_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     rope_body(R4D_ROPE_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_ROPE_ARGS
 #undef R4D_ROPE_PARAMS
@@ -832,9 +854,11 @@ __global__ __launch_bounds__(kThreads) void kv_store_kernel(R4D_KVS_PARAMS) {
     kv_store_body(k, v, slot, kv, head_dim, kv_heads, block_size, n_blocks, k_ld, v_ld);
 }
 __global__ __launch_bounds__(kThreads) void r4dchain_kv_store(R4D_KVS_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     kv_store_body(k, v, slot, kv, head_dim, kv_heads, block_size, n_blocks, k_ld, v_ld);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_KVS_PARAMS
 
@@ -1027,9 +1051,11 @@ __global__ __launch_bounds__(1024) void kv_store_i8_kernel(R4D_KVI_PARAMS) {
 }
 __global__ __launch_bounds__(1024) void r4dchain_kv_store_i8(R4D_KVI_PARAMS) {
     __shared__ float s_m[2][32];
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     kv_store_i8_body(R4D_KVI_ARGS, s_m);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_KVI_ARGS
 #undef R4D_KVI_PARAMS
@@ -1115,9 +1141,11 @@ __global__ __launch_bounds__(64) void kv_store_i4r_kernel(R4D_KVR_PARAMS) {
 }
 template <int HD, int BITS, int STREAMED>
 __global__ __launch_bounds__(64) void r4dchain_kv_store_i4r(R4D_KVR_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     kv_store_i4r_body<HD, BITS, STREAMED>(R4D_KVR_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_KVR_ARGS
 #undef R4D_KVR_PARAMS

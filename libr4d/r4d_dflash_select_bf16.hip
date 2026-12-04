@@ -151,10 +151,12 @@ __global__ __launch_bounds__(DSL_THREADS) void r4dchain_dflash_select(
     const r4d_u16* __restrict__ pred, const r4d_u16* __restrict__ succ,
     int* __restrict__ out, int steps, int K, int R, int V,
     int cand_ld, int hp_ld, int out_ld, int anchor_stride) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     r4d_dflash_select_body(cand, unary, hp, anchor, pred, succ, out, steps, K, R, V, cand_ld, hp_ld,
                            out_ld, anchor_stride);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* `chain`: the chained form (the plugin entry, where the row resolved with `chain`). */

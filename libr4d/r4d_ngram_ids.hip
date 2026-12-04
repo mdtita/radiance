@@ -152,9 +152,11 @@ __device__ __forceinline__ void ngram_ids_body(NGRAM_IDS_PARAMS) {
 template <class CH>
 __global__ __launch_bounds__(kNgThreads)
 void ngram_ids_kernel(NGRAM_IDS_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ngram_ids_body(tok, state, cu, mult, vsz, off, sidx, hini, nacc, ids, heads, ngram, per, W, eos, ids_ld, ahead, n_ahead, ahead_ld);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef NGRAM_IDS_PARAMS
 
@@ -245,10 +247,12 @@ __device__ __forceinline__ void ngram_hint_body(NGRAM_HINT_PARAMS) {
 template <class CH>
 __global__ __launch_bounds__(kNgThreads)
 void ngram_hint_kernel(NGRAM_HINT_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ngram_hint_body(tok, pos, cu, mult, vsz, off, sidx, tail, ids, n_seq, heads, ngram, per, eos,
                     ids_ld, hist, slots);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef NGRAM_HINT_PARAMS
 

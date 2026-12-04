@@ -367,9 +367,11 @@ __global__ __launch_bounds__(THR) void ar_mhc_pcn_wide_kernel(R4D_ARMHC_ARGS_DEC
 
 template <bool WF32, uint32_t THR, int HCM, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_mhc_pcn_wide(R4D_ARMHC_ARGS_DECL) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ar_mhc_pcn_wide_body<WF32, THR, HCM, WS>(R4D_ARMHC_ARGS_PASS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <bool WF32, int HCM, int WS>
@@ -478,9 +480,11 @@ __global__ __launch_bounds__(1024) void ar_mhc_pcn_tail_kernel(
 template <bool WF32, int HCM, int WS>
 __global__ __launch_bounds__(1024) void r4dchain_ar_mhc_pcn_tail(
     R4D_ARMHC_ARGS_DECL, unsigned int* __restrict__ tail, int nbt) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ar_mhc_pcn_tail_body<WF32, HCM, WS>(R4D_ARMHC_ARGS_PASS, tail, nbt);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <bool WF32, int HCM, int WS>
@@ -543,10 +547,12 @@ template <bool WF32, int HCM, int WS>
 __global__ __launch_bounds__(512) void r4dchain_ar_mhc_pcn_ti8(
     R4D_ARMHC_ARGS_DECL, unsigned int* __restrict__ tail, int nbt, int n_groups,
     long slot_stride_bytes, long b_off_bytes) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ar_mhc_pcn_tail_ti8_body<WF32, HCM, WS>(
         R4D_ARMHC_ARGS_PASS, tail, nbt, n_groups, slot_stride_bytes, b_off_bytes);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 #undef R4D_ARMHC_ARGS_PASS
@@ -947,9 +953,11 @@ __global__ __launch_bounds__(THR) void ar_mhc_post_4rank_kernel(R4D_AMP_POST_DEC
 
 template <uint32_t THR, int HCM, int WS>
 __global__ __launch_bounds__(THR) void r4dchain_ar_mhc_post_4rank_wide(R4D_AMP_POST_DECL) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ar_mhc_post_wide_body<THR, HCM, WS>(R4D_AMP_POST_PASS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <int HCM, int WS>
@@ -1033,9 +1041,11 @@ __global__ __launch_bounds__(1024) void ar_mhc_post_4rank_tail_kernel(
 template <int HCM, int WS>
 __global__ __launch_bounds__(1024) void r4dchain_ar_mhc_post_4rank_tail(
     R4D_AMP_POST_DECL, unsigned int* __restrict__ tail, int nbt) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ar_mhc_post_tail_exact_body<HCM, WS>(R4D_AMP_POST_PASS, tail, nbt);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <int HCM, int WS>
@@ -1072,10 +1082,12 @@ template <int HCM, int WS>
 __global__ __launch_bounds__(512) void r4dchain_ar_mhc_post_4rank_ti8(
     R4D_AMP_POST_DECL, unsigned int* __restrict__ tail, int nbt, int n_groups,
     long slot_stride_bytes, long b_off_bytes) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ar_mhc_post_tail_ti8_body<HCM, WS>(R4D_AMP_POST_PASS, tail, nbt, n_groups,
                                        slot_stride_bytes, b_off_bytes);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 #undef R4D_AMP_POST_PASS

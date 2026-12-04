@@ -1108,12 +1108,14 @@ template <int ABF16, int NORM, int VS, int NT, int ANC, int STG, int SDT, int CV
 __global__ __launch_bounds__(RU_V / VS * 2)
 void r4d_gdn_recurrent_update_kernel(RU_PARAMS)
 {
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   ru_update_body<ABF16, NORM, VS, NT, ANC, STG, SDT, CV, TREE>(
       q, k, v, av, bv, ab_stride, A_log, dt_bias, state, st_slot, st_head, o, oq, os, oq_pitch,
       os_ld, cu, sidx, sidx_stride, naccept, zg, zg_pitch, nw, neps, nact, H, Hg, scale, sp_thr,
       cv);
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 #undef RU_PARAMS
 

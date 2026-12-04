@@ -26,7 +26,9 @@ template <uint32_t THR, bool CHAIN, bool GRP = false>
 __device__ __forceinline__ void gelu_mul_quant_i8_body(
     const uint16_t* __restrict__ gu, signed char* __restrict__ q, float* __restrict__ S,
     uint16_t* __restrict__ yo, uint32_t n, uint32_t gu_ld, uint32_t y_ld) {
-    if (CHAIN) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CHAIN && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     extern __shared__ uint16_t ybuf[];
     __shared__ float lm[THR / 32];
     const uint32_t row = blockIdx.x;
@@ -46,7 +48,7 @@ __device__ __forceinline__ void gelu_mul_quant_i8_body(
     if constexpr (GRP) {
         __syncthreads();   // publishes ybuf to every thread
         q8_row_i8g<THR>(ybuf, qr, S + (size_t)row * (n / 128u), n);
-        if (CHAIN) r4d_chain_done();
+        if (found) r4d_chain_done(rec);
         return;
     }
     m = r4d_wave_max(m);
@@ -65,7 +67,7 @@ __device__ __forceinline__ void gelu_mul_quant_i8_body(
         const int t = __float2int_rn(bf16_to_f32(ybuf[src]) * inv);
         qr[i] = (signed char)(t < -128 ? -128 : (t > 127 ? 127 : t));
     }
-    if (CHAIN) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <uint32_t THR, bool GRP = false>
