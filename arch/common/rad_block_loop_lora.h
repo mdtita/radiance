@@ -325,7 +325,11 @@ inline int declare_loop_lora(RadBuilder* b, LoopLora* p, const char* name, const
         return RAD_OK;
     }
 
-    const int64_t group = p->group > 0 ? p->group : (p->rotated ? RAD_SCALE_GROUP : 0);
+    const bool coded_act = std::strcmp(act_dtype, "bf16") != 0 &&
+                           std::strcmp(act_dtype, "f16") != 0 &&
+                           std::strcmp(act_dtype, "f32") != 0;
+    const int64_t group = p->group > 0 ? p->group
+                        : ((p->rotated || coded_act) ? (int64_t)RAD_SCALE_GROUP : 0);
     RadParam sp[6];
     int n = 0;
     if (!p->expand_only) {
