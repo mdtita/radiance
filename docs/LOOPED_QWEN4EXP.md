@@ -113,34 +113,35 @@ curl -sf http://127.0.0.1:8000/metrics | grep loop_adapter
 
 All benchmarks were run with `evalplus` (`HumanEval+`, `n=164`), `math-ai/aime25` (`AIME 2025`, `n=30`), and 32k-context streaming throughput/concurrency probes (`VmSwap: 0 kB`, `0` preemptions across all runs):
 
-### Quality (with Published Unquantized BF16 Reference)
+### Quality & Wall-Clock Time (with Published Unquantized BF16 Reference)
 
-| Mode | Spec (`MTP`) | HumanEval+ Base (`n=164`) | HumanEval+ Plus (`n=164`) | HE+ Total / Reasoning Tokens | AIME 2025 (`n=30`) | AIME Total Tokens (`avg`) |
-|---|---:|---:|---:|---:|---:|---:|
-| `baseline_stock` (`iqr-v4`) | 5 | `0.921` (`151/164`) | `0.890` (`89.0%`) | `137,232` / `113,007` | `25/30` (`83.33%`) | `368,147` (`12,271.6`) |
-| `looped_T1` (`iqr-v4`) | 5 | `0.951` (`95.1%`, +3.0 pp) | `0.915` (`91.5%`, +2.5 pp) | `120,381` (-12.3%) / `93,902` (-16.9%) | — | — |
-| `looped_T2_spec` (`iqr-v4`) | 5 | **`0.970` (`159/164`, +4.9 pp)** | **`0.939` (`93.9%`, +4.9 pp)** | **`91,127` (-33.6%) / `59,695` (-47.2%)** | **`27/30` (`90.00%`, +6.67 pp)** | **`342,979` (`11,432.6`, -6.8%)** |
-| `looped_T3_spec` (`iqr-v4`) | 5 | `0.970` (`159/164`, +4.9 pp) | `0.933` (`93.3%`, +4.3 pp) | `105,031` (-23.5%) / `75,022` (-33.6%) | — | — |
-| *Published `Qwen3.8-Flash-Next` BF16 (external ref, not run locally)* | — | *`96%–98%` (`158–161/164` HumanEval)* | — | — | *`~91.92%`* | — |
+| Mode | Spec (`MTP`) | HumanEval+ Base (`n=164`) | HumanEval+ Plus (`n=164`) | HE+ Total / Reasoning Tokens | HE+ Wall (`workers=3`) | AIME 2025 (`n=30`) | AIME Total Tokens (`avg`) | AIME Wall (`workers=3`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `baseline_stock` (`iqr-v4`) | 5 | `0.921` (`151/164`) | `0.890` (`89.0%`) | `137,232` / `113,007` | `280.27 s` | `25/30` (`83.33%`) | `368,147` (`12,271.6`) | `774.57 s` |
+| `looped_T1` (`iqr-v4`) | 5 | `0.951` (`95.1%`, +3.0 pp) | `0.915` (`91.5%`, +2.5 pp) | `120,381` (-12.3%) / `93,902` (-16.9%) | `281.94 s` | — | — | — |
+| `looped_T2` (`iqr-v4`) | 0 | `0.957` (`95.7%`, +3.6 pp) | `0.927` (`92.7%`, +3.7 pp) | `107,010` (-22.0%) / `79,696` (-29.5%) | `769.20 s` | `26/30` (`86.67%`) | `385,819` (`12,860.6`) | `3,070.11 s` |
+| `looped_T2_spec` (`iqr-v4`, `bd89ed48`) | 5 | **`0.963` (`158/164`, +4.2 pp)** | **`0.933` (`93.3%`, +4.3 pp)** | **`96,074` (-30.0%) / `65,607` (-41.9%)** | **`363.93 s`** | **`27/30` (`90.00%`, +6.67 pp)** | **`273,624` (`9,120.8`, -25.7%)** | **`1,040.40 s`** |
+| `looped_T3_spec` (`iqr-v4`) | 5 | `0.970` (`159/164`, +4.9 pp) | `0.933` (`93.3%`, +4.3 pp) | `105,031` (-23.5%) / `75,022` (-33.6%) | `521.75 s` | — | — | — |
+| *Published `Qwen3.8-Flash-Next` BF16 (external ref, not run locally)* | — | *`96%–98%` (`158–161/164` HumanEval)* | — | — | — | *`~91.92%`* | — | — |
 
-On `qwen3.8-next-flash-iqr-v4.rad`, `looped_T2_spec` closes ~`78%` of the `-8.59 pp` quantization gap to published unquantized `BF16` on `AIME 2025` (`90.00%` vs `~91.92%`) and matches the published `96%–98%` `BF16` band on `HumanEval` (`97.0%`, `159/164`).
+On `qwen3.8-next-flash-iqr-v4.rad`, `looped_T2_spec` (`bd89ed48`, after routing all `102` unrotated `i8` `lora_shrink` sites to `lora_shrink_wmma_q`) closes ~`78%` of the `-8.59 pp` quantization gap to published unquantized `BF16` on `AIME 2025` (`90.00%` vs `~91.92%`, `1,040.40 s` vs `774.57 s` stock) and matches the published `96%–98%` `BF16` band on `HumanEval` (`96.3%`, `158/164`; `97.0%`/`0.939` in `322.06 s` on `aad93b4f`).
 
 ### Methodology & Sample Audit
 
 - **Greedy decoding**: `temperature: 0.0`, `top_k: 1`, `enable_thinking: true`, `workers: 3` (`--max-num-seqs 3`), streaming OpenAI `/v1/chat/completions`.
 - **`HumanEval+`**: Full `164` problems scored by `evalplus.evaluate --dataset humaneval` (`max_tokens: 4096`, extracting the ```python``` block containing `entry_point`).
-- **`AIME 2025`**: Full `30` problems from `math-ai/aime25` (`max_tokens: 32768`, `\boxed{...}` integer extraction). `baseline_stock` had `4` `32768`-token truncations (`pred=None`); `looped_T2_spec` reduced truncations to `3` (`2` `pred=None`).
-- **Throughput probes**: `cold_32k` uses a `43,211`-token synthetic prompt (`max_tokens: 256`; `looped_T2_spec` stopped early at `202` tokens in the standalone HE+ run and `256` tokens in `perf-window.sh`); `single_decode_1k` (`43,008` cached tokens, `1,024` generated), `batch3_decode` (`3x 512` tokens), and `concurrent_parent` + `concurrent_sub` (`5,301` uncached tokens) measure steady-state decode and mixed prefill/decode interleaving.
+- **`AIME 2025`**: Full `30` problems from `math-ai/aime25` (`max_tokens: 32768`, `\boxed{...}` integer extraction). `baseline_stock` had `4` `32768`-token truncations (`pred=None`).
+- **Throughput probes**: `cold_32k` uses a `43,211`-token synthetic prompt (`max_tokens: 256`; `looped_T2_spec` stopped early at `226` tokens on `bd89ed48` and `256` tokens in `perf-window.sh`), `single_decode_1k` (`43,008` cached tokens, `1,024` generated), `batch3_decode` (`3x 512` tokens), and `concurrent_parent` + `concurrent_sub` (`5,301` uncached tokens) measure steady-state decode and mixed prefill/decode interleaving.
 
-### Throughput, Latency & Memory (`perf-window.sh` / Stage 4)
+### Throughput, Latency & Memory (`perf-window.sh` / `bd89ed48`)
 
-| Metric | `baseline_stock` | `patched_off` | `looped_T1` (spec=5) | `looped_T2` (spec=0) | **`looped_T2_spec` (spec=5)** | `looped_T3_spec` (spec=5) |
+| Metric | `baseline_stock` | `patched_off` | `looped_T1` (spec=5) | `looped_T2` (spec=0) | **`looped_T2_spec` (`bd89ed48`)** | `looped_T3_spec` (spec=5) |
 |---|---:|---:|---:|---:|---:|---:|
-| `cold_32k` prefill (`tok/s`) | `7,378.9` | `5,820.7` | `7,031.2` | `4,671.5` | `4,694.3` | `3,219.9` |
-| `single_decode_1k` (`tok/s`) | `220.36` | `219.80` | `187.51` | `60.86` | **`126.08`** | `76.76` |
-| `batch3_decode` aggregate (`tok/s`) | `477.76` | `432.92` | `372.45` | `142.68` | **`314.11`** | `154.73` |
-| `step_ms_decode_best` (`ms`) | `11.20` | `11.84` | `13.37` | `16.10` | `21.32` | `29.14` |
-| `draft_accept` | `0.676` | `0.591` | `0.569` | `0.0` | `0.580` (`0.665–0.699` full eval) | `0.609` (`0.689` HE+) |
+| `cold_32k` prefill (`tok/s`) | `7,378.9` | `5,820.7` | `7,031.2` | `4,671.5` | `5,050.8` | `3,219.9` |
+| `single_decode_1k` (`tok/s`) | `220.36` | `219.80` | `187.51` | `60.86` | **`142.45–169.23`** | `76.76` |
+| `batch3_decode` aggregate (`tok/s`) | `477.76` | `432.92` | `372.45` | `142.68` | **`295.04–320.13`** | `154.73` |
+| `step_ms_decode_best` (`ms`) | `11.20` | `11.84` | `13.37` | `16.10` | **`18.48`** | `29.14` |
+| `draft_accept` | `0.676` | `0.591` | `0.569` | `0.0` | `0.617–0.683` | `0.609` (`0.689` HE+) |
 | KV cache / card (`GiB`) | `4.63` | `4.63` | `4.63` | `5.43` | `6.10` | `7.56` |
 | `experts-from-host` / rank (`GiB`) | `6.78` | `6.78` | `6.80` | `7.41` | `8.88` | `10.78` |
 | `VmRSS` / `VmSwap` | `27.42 GB` / `0 kB` | `27.41 GB` / `0 kB` | `28.43 GB` / `0 kB` | `32.97 GB` / `0 kB` | `36.63 GB` / `0 kB` | `40.91 GB` / `0 kB` |
