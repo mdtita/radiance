@@ -60,6 +60,54 @@
 
 namespace rad {
 
+/* A paged group is a cache a pass of the loop can own; a linear or conv group is served by state
+ * columns instead, which scale with the passes on their own. */
+static bool is_paged_cache(const KVGroupInfo& g) {
+    return !g.zero && (g.decl.kind == RAD_KV_FULL || g.decl.kind == RAD_KV_WINDOW ||
+                       g.decl.kind == RAD_KV_RING);
+}
+
+/* The adapter gives every pass its own attention history: pass p appends the K/V it computed itself
+ * and attends over that, never over another pass's rows, so a looped layer that has a cache at all
+ * needs one per pass. The kernel plugin declares those caches -- the engine cannot build one -- so
+ * this is where a plugin that has not caught up is caught. Without the check T passes overwrite one
+ * another's rows silently and the model runs, answers, and is wrong. Returns the extra caches found
+ * so the caller can say what they cost. */
+static int check_loop_caches(const std::vector<KVGroupInfo>& groups, const char* arch, int core_start,
+                             int core_end, int passes, int rank, int* extra_caches) {
+    *extra_caches = 0;
+    if (passes <= 1) return RAD_OK;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        if (!is_paged_cache(groups[g])) continue;
+        for (int layer : groups[g].layers) {
+            if (layer < core_start || layer >= core_end) continue;
+            int n = 0;
+            for (const KVGroupInfo& h : groups)
+                if (is_paged_cache(h) &&
+                    std::find(h.layers.begin(), h.layers.end(), layer) != h.layers.end())
+                    ++n;
+            if (n >= passes) continue;
+            RAD_ERR("rank %d: --loop-passes %d caches the looped layer %d %d time%s and a pass "
+                    "reads back only its own history, so it needs %d. '%s' declares the per-pass "
+                    "caches a looped core runs on; this build's plugin declares none for layer %d.",
+                    rank, passes, layer, n, n == 1 ? "" : "s", passes,
+                    arch && *arch ? arch : "the model's architecture", layer);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    /* One pass over the window's cached layers, counting the caches past the first: what the extra
+     * passes were bought with, which is what the pool line beside it is priced in. */
+    for (int layer = core_start; layer < core_end; ++layer) {
+        int n = 0;
+        for (const KVGroupInfo& h : groups)
+            if (is_paged_cache(h) &&
+                std::find(h.layers.begin(), h.layers.end(), layer) != h.layers.end())
+                ++n;
+        if (n > 1) *extra_caches += n - 1;
+    }
+    return RAD_OK;
+}
+
 int Engine::configure_kv() {
     /* Resolved once, for the cache below and Scheduler::init later (see Engine::geo_). */
     RAD_TRY(chunk_geometry_resolve(ranks_[0]->program, cfg_, &geo_));
@@ -91,7 +139,30 @@ int Engine::configure_kv() {
         r->kv.set_drafter_window_snapshot(drafter_window_snap(r->program));
         RAD_TRY(r->kv.plan_groups(r->program.kv_groups, cfg_));
         if (i == 0) drafter_snap_ = r->kv.drafter_window_snapshot();
+        /* A looped core runs T passes and every pass keeps its own attention history, so the plugin
+         * had to declare a cache per pass and the pool has to page a full context with those caches
+         * in it. Both are refused rather than worked around: the first failure mode is a model that
+         * answers wrongly, the second is a context quietly shorter than the one asked for. */
+        int extra_caches = 0;
+        if (loop_adapter_.tensor_count() > 0)
+            RAD_TRY(check_loop_caches(r->program.kv_groups, meta_.arch_id ? meta_.arch_id : "?",
+                                      loop_adapter_.config().core_start,
+                                      loop_adapter_.config().core_end, cfg_.loop_passes, r->index,
+                                      &extra_caches));
         const int64_t t = r->kv.paged_tokens(r->pools.kv().avail());
+        if (extra_caches > 0 && t != KVManager::kUnboundedTokens && t < cfg_.max_ctx) {
+            RAD_ERR("rank %d: with the loop's %d extra attention caches the KV pool pages %lld "
+                    "tokens, short of the %lld one --max-model-len sequence needs. Those caches come "
+                    "out of the same pool as the trunk's and the prefix cache's, so the engine will "
+                    "not answer with a shorter context than it was asked for: run fewer passes "
+                    "(--loop-passes %d now), or give the cache more of the card.",
+                    r->index, extra_caches, (long long)t, (long long)cfg_.max_ctx,
+                    cfg_.loop_passes);
+            return RAD_E_NOMEM;
+        }
+        if (extra_caches > 0)
+            RAD_INFO("rank %d: %d attention caches beyond the trunk's carry the loop's extra passes, "
+                     "planned into the same KV pool", r->index, extra_caches);
         /* A rank plan() re-sized for the common token count must page at least that count (same
          * plan, same bytes); anything less is a broken invariant. */
         if (rank_cfg_[i].vram_kv_mib < cfg_.vram_kv_mib && t < kv_planned_tokens_) {

@@ -107,8 +107,12 @@ public:
         return d.max_prompt + d.max_frames + std::max<int64_t>(d.first_frame, 0) + 1;
     }
     int64_t seq_rows(int64_t prompt, int64_t frames) const;
-    /* State slots a state_index row holds at most: the state, and the scratch a kernel serving
-     * speculation asks for (RadKVGroupBatch::state_index_pitch), which a generator never runs. */
+    /* Columns a state_index row is allowed to hold here. The row is laid out per pass of a looped
+     * core (KVManager::state_index_row): one column a pass for a core that does not speculate --
+     * which is every generator, since a generator has no drafter and commits the one row it runs --
+     * and six a pass for one that does. Eight is therefore exactly what the flag's cap of
+     * `--loop-passes 8` can ask a generator for, and the width that refuses here is a generator
+     * being pointed at a speculating deployment, which it cannot serve at any depth. */
     static constexpr int64_t kMaxStateWidth = 8;
 
     /* Queue a request, refused at once with `why` when it can never run. */

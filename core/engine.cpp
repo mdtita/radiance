@@ -4223,11 +4223,18 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
 
     kv_iface_ = std::make_unique<KVBinding<KVManager>>(&ranks_[0]->kv);
     pc_iface_ = std::make_unique<PCBinding<PrefixCache>>(&ranks_[0]->prefix);
+    /* The looped core's identity partitions the block cache too (PCBinding::loop_salt): passes
+     * 1..T-1 write their own attention history, so the KV behind a chain says how deep the loop ran
+     * as surely as it says which tokens produced it. Derived at declare, beside the load, where the
+     * digest and the served depth are first both known; zero with no adapter loaded, which is every
+     * configuration that predates the flag, and then every chain hashes as it did. */
+    auto* pcb = static_cast<PCBinding<PrefixCache>*>(pc_iface_.get());
+    pcb->loop_salt = loop_salt_;
     /* The control vector's identity partitions the block cache (PCBinding::salt_id): a request
      * that runs with the projection on never adopts a block or a linear-state snapshot produced
      * without it, or the other way round. Zero with no vector loaded, and then every chain hashes
      * exactly as it did before the feature existed. */
-    static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->salt_id = cvec_salt_;
+    pcb->salt_id = cvec_salt_;
     /* The restore path, installed only when the tiers are on. The scheduler calls it before the
      * admission lookup without knowing about tiers, so it is a callable rather than an include in
      * core/sched.
@@ -4726,6 +4733,43 @@ std::string Engine::cvec_json() const {
     return o.dump();
 }
 
+/* The looped core's adapter (--loop-adapter), in the same shape as cvec_json(): `available`
+ * first, and nothing else until the loader has a catalogue. Every number here is the view the
+ * arch declared against -- the served depth, the core window, the ranks, the identity -- so a UI
+ * never re-reads the sidecar to draw a badge, and the VRAM is the upload's own byte count. */
+std::string Engine::loop_adapter_json() const {
+    Json o;
+    const bool have = loop_adapter_.tensor_count() > 0;
+    o["available"] = have;
+    if (!have) return o.dump();
+    const RadLoopAdapter& v = loop_adapter_view_;
+    char hex[19];
+    snprintf(hex, sizeof hex, "%016llx", (unsigned long long) v.digest);
+    o["passes"]                 = v.num_passes;
+    o["max_passes"]             = v.max_passes;
+    o["t_max"]                  = v.t_max;   /* -1 = uncapped, the sidecar's null */
+    o["core_start"]             = v.core_start;
+    o["core_end"]               = v.core_end;
+    o["core_len"]               = v.core_len;
+    o["coda_layers"]            = v.n_coda_layers;
+    o["core_gdn_steps"]         = v.n_core_gdn_steps;
+    o["core_qsa_steps"]         = v.n_core_qsa_steps;
+    o["entry_rank"]             = v.entry_rank;
+    o["mixer_rank"]             = v.mixer_rank;
+    o["lora_rank"]              = v.lora_rank;
+    o["router_lora_rank"]       = v.router_lora_rank;
+    o["coda_lora_rank"]         = v.coda_lora_rank;
+    o["lora_alpha"]             = v.lora_alpha;
+    o["digest"]                 = std::string(hex);
+    o["vram_bytes"]             = loop_factor_bytes_;
+    /* The per-pass group sets the core declares beyond pass 0: pass 0 runs on the trunk's own
+     * caches, and every pass past it adds its own set. The recurrent groups do not multiply --
+     * they carry one column per pass inside the same group -- so the count is passes - 1. */
+    o["extra_kv_groups"]        = v.num_passes > 1 ? v.num_passes - 1 : 0;
+    o["dflash_bridges_skipped"] = (int64_t) loop_adapter_.skipped().size();
+    return o.dump();
+}
+
 /* The engine's part of /server_info: model, cards, KV, drafting and wire, for a running process.
  * The server holds only interfaces, so the engine renders this object and the server splices it in
  * verbatim. */
@@ -4755,6 +4799,11 @@ std::string Engine::engine_info() const {
                                     { "resolved", table_placement_name(cfg_.tower_resolved) } };
     e["prefix_cache"]           = cfg_.prefix_cache;
     e["control_vector"]         = Json::parse(cvec_json());
+    /* The looped core, in the same shape as the control vector above: the key is always there,
+     * and `available` -- false with no adapter -- is what a client tests before reading the
+     * rest. The page declares `engine.loop_adapter` in kPageReads, and every declared field must
+     * be one the route emits (dashboard_test), so an unconditional key is the pattern's rule. */
+    e["loop_adapter"]           = Json::parse(loop_adapter_json());
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
     if (!cfg_.checkpoint_dir.empty()) {
         e["checkpoint_dir"]           = cfg_.checkpoint_dir;

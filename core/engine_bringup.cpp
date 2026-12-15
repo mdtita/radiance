@@ -286,6 +286,127 @@ static int64_t meminfo_bytes(const char* key) {
     return -1;
 }
 
+/* ------------------------------------------------------------------ the looped adapter's table
+ *
+ * The fold itself is host work -- `Adapter::pack`, core/loop/loop_adapter.cpp -- and this is the copy
+ * that makes it readable by a kernel. Three properties of the buffers decide the shape of it:
+ *
+ *   - they are `RAD_BUF_PERSIST`, so each keeps its arena offset at every arena level and the address
+ *     taken here is the address every later step sees;
+ *   - the bytes come off the top of the arena, before the weights and the KV cache are split
+ *     (core/mem/vram_budget.cpp:213), so what the table costs shows up as a smaller cache rather than
+ *     as a second accounting the budget has never heard of;
+ *   - a declared buffer has no shard field, so the whole table is replicated on every rank -- 131 MB
+ *     of factors at two passes, 209 MB at eight, plus whatever the plugin's `loop.slot.<N>` tables ask
+ *     for -- and `--placement expert_tiered` never touches any of it, because the tiering planner
+ *     walks `prog.weights` only (core/place/planner.cpp:369).
+ *
+ * The two-way name check runs before the first copy and on every rank's own program: a factor with no
+ * buffer and a buffer with no factor are one bug seen from either side, the fold and the declarations
+ * disagreeing about the table. Skipping the offender is not survivable -- the kernel that reads that
+ * buffer would run on arena bytes -- so this refuses the launch. */
+int Engine::loop_upload() {
+    /* The one guard, and the whole of what a process without --loop-adapter pays: one counter. No
+     * fold, no allocation, no stream, no device call, no log line. */
+    if (loop_adapter_.tensor_count() == 0) return RAD_OK;
+
+    std::vector<rad::loop::Adapter::PackedFactor> packed;
+    std::string why;
+    int st = loop_adapter_.pack(&packed, &why);
+    if (st != RAD_OK) {
+        RAD_ERR("loop adapter: the fold refused: %s", why.c_str());
+        return st;
+    }
+
+    std::vector<std::vector<rad::loop::DeclaredFactor>> declared(ranks_.size());
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        for (const BufferInfo& b : ranks_[ri]->program.buffers) {
+            if (!rad::loop::loop_buffer_key(b.name).starts_with("loop.")) continue;
+            declared[ri].push_back({b.name, (int) b.decl.dtype, b.bytes});
+        }
+        why.clear();
+        const int chk = rad::loop::check_pack_against_declared(packed, declared[ri], &why);
+        if (chk != RAD_OK) {
+            RAD_ERR("rank %zu: the looped adapter cannot be uploaded: %s", ri, why.c_str());
+            return chk;
+        }
+    }
+
+    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+        Rank& r = *ranks_[ri];
+        const Program& P = r.program;
+        if (rad_dev_set(r.device) < 0) {
+            RAD_ERR("rank %zu: loop adapter: cannot bind its device", ri);
+            return RAD_E_DEVICE;
+        }
+        /* One private stream per rank, for the reason Engine::lora_copy gives (core/engine_lora.cpp
+         * :325): the compute stream may be recording a pass, and a copy issued into it becomes part
+         * of the graph instead of the bytes the graph starts with. */
+        RadStream cpy{};
+        if (rad_stream_create(&cpy, 0) < 0) {
+            RAD_ERR("rank %zu: loop adapter: no copy stream", ri);
+            return RAD_E_DEVICE;
+        }
+        int rc = RAD_OK;
+        size_t buffers = 0;
+        int64_t total = 0;
+        std::vector<uint8_t> fill;      /* a `loop.slot.<N>` buffer, sized by its own declaration */
+        for (size_t bi = 1; bi < P.buffers.size() && rc == RAD_OK; ++bi) {
+            const BufferInfo& b = P.buffers[bi];
+            const std::string key = rad::loop::loop_buffer_key(b.name);
+            if (!key.starts_with("loop.")) continue;
+            const rad::loop::Adapter::PackedFactor* f = nullptr;
+            for (const auto& p : packed)
+                if (p.name == key) { f = &p; break; }
+            const void* src = nullptr;
+            const int64_t n = b.bytes;
+            if (f) {
+                src = f->bytes.data();
+            } else {
+                /* The constant table the plugin declared and no tensor carries. The declared size is
+                 * the whole instruction, so it is written here rather than refused: the check above
+                 * already established this name is `loop.slot.<N>` and I32. */
+                const int v = rad::loop::loop_slot_constant(key);
+                if (v < 0) {
+                    rc = RAD_E_STATE;
+                    RAD_ERR("rank %zu: loop adapter: buffer '%s' has neither a factor nor a constant",
+                            ri, b.name.c_str());
+                    break;
+                }
+                fill.assign((size_t) n, 0);
+                const int32_t word = (int32_t) v;
+                for (int64_t at = 0; at + 4 <= n; at += 4) std::memcpy(fill.data() + at, &word, 4);
+                src = fill.data();
+            }
+            char* dst = (char*) r.ctx.buf_ptr((rad_buf) bi);
+            if (!dst) {
+                rc = RAD_E_STATE;
+                RAD_ERR("rank %zu: loop adapter: buffer '%s' has no address", ri, b.name.c_str());
+                break;
+            }
+            if (n > 0 && rad_memcpy_async(dst, src, (size_t) n, cpy) < 0) {
+                rc = RAD_E_DEVICE;
+                RAD_ERR("rank %zu: loop adapter: the copy into '%s' failed", ri, b.name.c_str());
+                break;
+            }
+            ++buffers;
+            total += n;
+        }
+        const int sy = rad_stream_sync(cpy);
+        rad_stream_destroy(cpy);
+        if (rc == RAD_OK && sy < 0) {
+            rc = RAD_E_DEVICE;
+            RAD_ERR("rank %zu: loop adapter: the copies did not land", ri);
+        }
+        if (rc != RAD_OK) return rc;
+        loop_factor_bytes_ = (uint64_t)total;
+        RAD_INFO("rank %zu: the looped adapter's table is on the card -- %zu buffers from %zu packed "
+                 "factors, %s, adapter digest %016llx", ri, buffers, packed.size(),
+                 humanb(total).c_str(), (unsigned long long) loop_adapter_.digest());
+    }
+    return RAD_OK;
+}
+
 /* The amdgpu driver's cap on the memory every process together pins: RAM less 1/64 and 1.5 GiB
  * (half of RAM less 1/64 below 3 GiB), unless amdgpu.no_system_mem_limit lifts it;
  * ttm.pages_limit does not apply. -1 when lifted (`*lifted` set) or MemTotal is unreadable. */
@@ -1263,6 +1384,13 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     if (cvec_.loaded() && rank >= 0 && rank < (int) cvec_views_.size() &&
         (cvec_views_[(size_t) rank].dir || cvec_views_[(size_t) rank].tgate_tbl))
         bc.cvec = &cvec_views_[(size_t) rank];
+    /* The looped core's adapter, when one was loaded at bringup: its shape only, never its factors,
+     * and read during declare only (the engine owns it for the process's life). A catalogue that
+     * loaded carries tensors -- the loader refuses one whose families it cannot map -- so that is the
+     * test for one. With --loop-adapter unset, which is every configuration that runs today, the
+     * pointer stays null: a plugin then declares nothing extra and the graph is byte-identical to the
+     * one recorded before this field existed. */
+    if (loop_adapter_.tensor_count() > 0) bc.loop_adapter = &loop_adapter_view_;
     return bc;
 }
 
@@ -1753,7 +1881,7 @@ int Engine::declare() {
         /* The checkpoint stage (KVManager::ckpt_stage), planned before any KV plan is made, where
          * a tail snapshot can be taken inside the last chunk: the plugin cuts its step for it and
          * a hit resumes at the nearest snapshot (the exact grid snapshots where a chunk starts). */
-        cfg_.ckpt_stage = ckpt_snap_ok_ && !cfg_.prefix_exact;
+        cfg_.ckpt_stage = ckpt_snap_ok_ && !cfg_.prefix_exact && cfg_.loop_passes <= 1;
         if (draft_tree_) {
             const char* why = "the model's plugin measured a gain with them";
             RAD_INFO("draft trees: asked -- %s", why);
@@ -1800,6 +1928,10 @@ int Engine::declare() {
         }
         cfg_.n_spec_head = cfg_.n_spec;
         cfg_.n_spec      = window;
+        if (cfg_.loop_passes > 1)
+            RAD_INFO("looped core at %d pass(es) with speculation: the verify window resolves to %d "
+                     "token(s), so a step carries %d row(s) a sequence and each pass keeps its own "
+                     "state and replay factors", cfg_.loop_passes, cfg_.n_spec, cfg_.n_spec + 1);
         RAD_INFO("draft suffix: on -- a host-built step verifies up to %d row(s) of the sequence's own "
                  "history when its last %d token(s) recur (path score >= %.2f); the head drafts %d "
                  "round(s), the verify window is %d", cfg_.draft_suffix_max, cfg_.draft_suffix_min_match,
@@ -1965,6 +2097,88 @@ int Engine::declare() {
     } else {
         cvec_default_.store(false);
         cvec_set_cast_mode(&cvec_cast_, false);
+    }
+
+    /* The looped core's adapter (--loop-adapter, core/loop/loop_adapter.h) is read here, beside the
+     * control vector and for the same reason: a plugin learns of it only from RadBuildCtx, so it must
+     * be in hand before any rank declares, and one whose path is wrong or whose sidecar the loader
+     * refuses has to fail now, with the loader's own message naming the file or tensor, rather than at
+     * the first token with a graph that declared the wrong shapes. With the flag unset -- every
+     * configuration that runs today -- nothing here reads a file, allocates, or takes a path that
+     * changes what a rank declares: the view stays zero, RadBuildCtx::loop_adapter stays null, and the
+     * recorded graph is the one recorded before the field existed. */
+    if (!cfg_.loop_adapter.empty()) {
+        if (!arch_probe_.loop_adapter_ok) {
+            RAD_ERR("--loop-adapter %s: architecture '%s' does not yet support a looped-core adapter: "
+                    "the '%s' plugin declares no adapter buffers", cfg_.loop_adapter.c_str(),
+                    meta_.arch_id ? meta_.arch_id : "?", plugins_.arch_plugin.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        /* What stays refused is the one drafter shape whose proposals cannot be verified per pass:
+         * a tree. The per-pass attention declares no tree form at all -- a pass gets `attn_paged`
+         * and `kv_store` (arch/qwen4exp_fp8/qwen4exp_fp8.cpp), and both tree paths are guarded by
+         * `draft_pass == 0` -- so a tree step would run its passes against the chain form and
+         * silently score rows the walk never issued. */
+        if (cfg_.loop_passes > 1 && draft_tree_) {
+            RAD_ERR("--loop-passes %d with a tree drafter (the model's plugin reports a tree gain, "
+                    "so this deployment verifies trees): a pass of the looped core declares no tree "
+                    "verify, so a tree's rows have no per-pass attention to be verified against. "
+                    "Serve the loop with a chain, which means a container whose plugin reports no "
+                    "tree gain, or draft nothing (--num-speculative-tokens 0), or serve one pass "
+                    "(--loop-passes 1)",
+                    cfg_.loop_passes);
+            return RAD_E_UNSUPPORTED;
+        }
+        std::string why;
+        if (loop_adapter_.load(cfg_.loop_adapter, cfg_.loop_passes, &why) != RAD_OK) {
+            RAD_ERR("--loop-adapter %s: %s", cfg_.loop_adapter.c_str(), why.c_str());
+            loop_adapter_ = rad::loop::Adapter{};
+            return RAD_E_INVAL;
+        }
+        const rad::loop::LoopConfig& lc = loop_adapter_.config();
+        loop_adapter_view_              = RadLoopAdapter{};
+        loop_adapter_view_.core_start   = lc.core_start;
+        loop_adapter_view_.core_end     = lc.core_end;
+        loop_adapter_view_.core_len     = lc.core_len();
+        loop_adapter_view_.max_passes   = lc.max_passes;
+        loop_adapter_view_.t_max        = lc.t_max;
+        loop_adapter_view_.num_passes   = lc.num_passes;
+        loop_adapter_view_.entry_rank   = lc.entry_rank;
+        loop_adapter_view_.mixer_rank   = lc.mixer_rank;
+        loop_adapter_view_.lora_rank    = lc.lora_rank;
+        loop_adapter_view_.router_lora_rank = lc.router_lora_rank;
+        loop_adapter_view_.coda_lora_rank   = lc.coda_lora_rank;
+        loop_adapter_view_.lora_alpha       = lc.lora_alpha;
+        loop_adapter_view_.coda_lora_layers = lc.coda_lora_layers;
+        loop_adapter_view_.n_core_gdn_steps = loop_adapter_.n_core_gdn_steps();
+        loop_adapter_view_.n_core_qsa_steps = loop_adapter_.n_core_qsa_steps();
+        loop_adapter_view_.n_coda_layers    = loop_adapter_.n_coda_layers();
+        loop_adapter_view_.digest           = loop_adapter_.digest();
+        loop_adapter_view_.skipped_dflash_bridges = loop_adapter_.skipped().empty() ? 0 : 1;
+        const uint64_t mixed = loop_adapter_.digest() ^
+                               ((uint64_t)lc.num_passes * 0xff51afd7ed558ccdull);
+        loop_salt_ = (mixed << 23) | (mixed >> 41);
+        if (!loop_adapter_.skipped().empty())
+            RAD_WARN("adapter carries DFlash bridges; qwen4exp drafts with MTP; skipping bridge "
+                     "tensors: %zu of them, first %s",
+                     loop_adapter_.skipped().size(), loop_adapter_.skipped().front().c_str());
+
+        RAD_INFO("looped core: %s -- layers %d..%d served at %d pass(es), t_max %s, %d conditioning "
+                 "slot(s); %d core step(s), %d recurrent and %d sparse-attention, then %d coda "
+                 "layer(s); ranks entry %d, mixer %d, lora %d/%d/%d at alpha %.1f; %zu tensor(s), "
+                 "digest %016llx, prefix salt %016llx",
+                 loop_adapter_.path().c_str(), lc.core_start, lc.core_end, lc.num_passes,
+                 lc.t_max < 0 ? "uncapped" : "capped", lc.max_passes,
+                 loop_adapter_.n_core_gdn_steps() + loop_adapter_.n_core_qsa_steps(),
+                 loop_adapter_.n_core_gdn_steps(),
+                 loop_adapter_.n_core_qsa_steps(), loop_adapter_.n_coda_layers(), lc.entry_rank,
+                 lc.mixer_rank, lc.lora_rank, lc.router_lora_rank, lc.coda_lora_rank,
+                 lc.lora_alpha, loop_adapter_.tensor_count(),
+                 (unsigned long long) loop_adapter_.digest(),
+                 (unsigned long long) loop_salt_);
+        decide("looped core", loop_adapter_.path(),
+               "--loop-adapter: the plugin declares its buffers from the adapter's shape at declare; "
+               "the factors reach the card with the kernels that read them");
     }
 
     /* --expert-profile, read before the declare: the planner ranks residency by it, and a plugin
@@ -3616,6 +3830,12 @@ int Engine::start() {
     /* Runtime LoRA: the startup adapters, copied into their slots now that every rank's pools
      * have an address and before any step can read them. */
     RAD_TRY(lora_start());
+
+    /* The looped core's adapter, folded and copied now that every rank's buffers have an address:
+     * the table is read by the first step that runs a pass past the first, so it has to be on the
+     * card before the StepSlots that describe that step exist. Nothing happens without
+     * --loop-adapter, and every refusal here names the buffer or the tensor that caused it. */
+    RAD_TRY(loop_upload());
 
     /* ---- the loan: the cache's idle blocks, lent to the expert slab in place -----------------
      *
