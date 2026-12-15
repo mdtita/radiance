@@ -268,7 +268,7 @@ int64_t r4d_rad_attn_rel_scratch    (const RadArgs*);
  * launches (r4d_norm_join_bf16.hip), and expert_scale, the embed_lookup + mul pair that scales
  * each routing weight by its expert's scale (r4d_expert_scale_bf16.hip). */
 /* Runtime LoRA's two halves, each row's adapter named by its slot (r4d_lora_bf16.hip): the scalar
- * rows, and the tiled rows (a WMMA shrink over row tiles with a K split fixed by K and R, its
+ * rows, and the tiled rows (a WMMA shrink over row tiles with a K split fixed by K, R and S, its
  * partials in the op's scratch, and an expand that stages B[s] in LDS for a tile of rows). */
 int     r4d_rad_lora_shrink             (const RadArgs*, RadStream);
 int     r4d_rad_lora_expand             (const RadArgs*, RadStream);
