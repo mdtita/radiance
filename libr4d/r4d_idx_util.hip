@@ -15,10 +15,12 @@ static inline int st_of(hipError_t e) { return e == hipSuccess ? RAD_OK : R4D_NO
 template <class CH>
 __global__ __launch_bounds__(kT) void iota_kernel(int* __restrict__ y, int n, int start, int step,
                                                   int period) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const int i = blockIdx.x * kT + threadIdx.x;
     if (i < n) y[i] = start + (period > 0 ? i % period : i) * step;
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 __global__ __launch_bounds__(kT) void sub_i32_kernel(const int* __restrict__ x,

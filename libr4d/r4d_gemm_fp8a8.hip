@@ -1139,9 +1139,11 @@ void r4dchain_gemm_fp8a8(
     uint16_t* __restrict__ Yb = nullptr,
     uint32_t q_ld = 0, uint32_t s_ld = 0, uint32_t y_ld = 0,
     const uint16_t* __restrict__ Bias = nullptr, uint32_t c_ld = 0) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     gemm_fp8a8_body<Full, NT, MW, FK, GATED, I8, BIAS, SB>(R4D_F8K_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_F8K_ARGS
 __global__ void splitk_reduce_kernel(const float* __restrict__ ws, uint16_t* __restrict__ y,

@@ -185,7 +185,9 @@ __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     const int32_t* __restrict__ ids, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, uint32_t T, uint32_t n_expert, int32_t base, Protect prot,
     int32_t* __restrict__ inv) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     __shared__ ScatterLds<kScatWaves> sl;
     const uint32_t tid = threadIdx.x;
     for (uint32_t e = tid; e < n_expert; e += blockDim.x) sl.cnt[e] = 0;
@@ -195,7 +197,7 @@ __global__ __launch_bounds__(kScatWaves * kSortWave) void scatter_small_kernel(
     }
     lds_barrier();
     scatter_small_place<kScatWaves, INV>(sorted, off, cnt, T, n_expert, sl, inv);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 }  // namespace

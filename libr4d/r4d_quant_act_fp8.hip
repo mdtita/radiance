@@ -63,7 +63,9 @@ __device__ __forceinline__ void quant_act_fp8_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
     static_assert(SUB == 1 || (SUB == 2 && I8), "a 256 group is the int8 quantiser's");
-    if (CHAIN) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CHAIN && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const size_t xrow = (size_t)row * x_ld;
@@ -118,7 +120,7 @@ __device__ __forceinline__ void quant_act_fp8_body(
             if (c0 < K) *(uint32_t*)(q + qrow + c0) = (uint32_t)pk;
         }
     }
-    if (CHAIN) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // Per-32 E4M3 quantiser (ERNIE-5.5 D0 mxfp8): four 8-lane sub-groups per wave so every active wave
@@ -127,7 +129,9 @@ template <bool UE8M0, bool CHAIN>
 __device__ __forceinline__ void quant_act_fp8_g32_body(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint32_t K, uint32_t nkb, uint32_t x_ld, uint32_t q_ld, uint32_t s_ld) {
-    if (CHAIN) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CHAIN && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     const uint32_t row = blockIdx.x;
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint32_t sub = lane >> 3, slane = lane & 7u;
@@ -159,7 +163,7 @@ __device__ __forceinline__ void quant_act_fp8_g32_body(
                                              fminf(fmaxf(v[3] * inv, -448.0f), 448.0f), pk, true);
         if (c0 < K) *(uint32_t*)(q + qrow + c0) = (uint32_t)pk;
     }
-    if (CHAIN) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 #define R4D_QAF_PARAMS const uint16_t* __restrict__ x, uint8_t* __restrict__ q,                  \

@@ -246,7 +246,9 @@ template <int MT, int MR, typename OT, class CH>
 __global__ __launch_bounds__(KW * 32) void iq2w_kernel(const uint8_t* __restrict__ W,
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
     static_assert(MT == 1, "one 16-row token tile a launch");
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     __shared__ float sP[KW][16][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
@@ -257,7 +259,7 @@ __global__ __launch_bounds__(KW * 32) void iq2w_kernel(const uint8_t* __restrict
     v8f acc = iq2w_tile<MR>(W + (size_t)(n0 + c) * (K >> 8) * 66,
                             c < M ? x + (size_t)c * x_ld : nullptr, K, wave % kw, kw, h);
     tile_out<OT>(sP, acc, wave, kw, c, h, M, [&](int r) { return y + (size_t)r * y_ld; }, n0, live);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* moe_gemm_ggml over IQ2_XXS experts: block (tile, y) takes the y-th expert that has rows and every
@@ -272,7 +274,9 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __rest
         const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     /* A pass's partials alternate between two slots: a slow wave still sums pass p while a fast one
      * writes p + 1. */
     __shared__ float sP[2][KW][16][16];
@@ -337,7 +341,7 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_kernel(const uint8_t* __rest
         for (int r = hi0; r < T; ++r)
             if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* iq2w_moe_kernel's passes, each the same tile of the same expert rows in the same order, so the
@@ -352,7 +356,9 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_sa_kernel(const uint8_t* __r
         const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     __shared__ float sP[2][KW][16][16];
     __shared__ unsigned s_has[kGwNe / 32];
     __shared__ int s_pass[kGwListMax];
@@ -424,7 +430,7 @@ __global__ __launch_bounds__(KW * 32) void iq2w_moe_sa_kernel(const uint8_t* __r
         for (int r = hi0; r < T; ++r)
             if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* A one-token launch whose rows hold 9 to 14 256-k blocks (DeepSeek V4's down projection: 9; 16
@@ -440,7 +446,9 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
         const uint8_t* const* __restrict__ Wtab, long long w_es, const __hip_bfloat16* __restrict__ x,
         long x_ld, const int32_t* __restrict__ sorted, const int32_t* __restrict__ off, int T, int ne,
         int top_k, int a_sorted, int AR, __hip_bfloat16* __restrict__ y, long y_ld, int N, int K) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     __shared__ float s_dd[kGwDxMaxNb][8][16], s_db[kGwDxMaxNb][8][16], s_acc[KW][16];
     __shared__ unsigned s_has[kGwNe / 32];
     __shared__ int s_pass[kGwListMax];
@@ -561,7 +569,7 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
         for (int r = hi0; r < T; ++r)
             if (sorted[r] < 0) y[(size_t)r * y_ld + n0 + c] = z;
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 
@@ -578,7 +586,9 @@ __device__ __forceinline__ v4f dec8_q8(unsigned lo, unsigned hi) {   // 8 int8 (
 template <int MT, int MR, typename OT, class CH>
 __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict__ W,
         const __hip_bfloat16* __restrict__ x, long x_ld, OT* __restrict__ y, long y_ld, int M, int N, int K) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     __shared__ float sP[KW][MT][16][16];
     const int lane = threadIdx.x & 31;
     const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
@@ -665,7 +675,7 @@ __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict_
         if constexpr (sizeof(OT) == 4) y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = sum;
         else y[(size_t)m * y_ld + blockIdx.x * 16 + cc] = __float2bfloat16(sum);
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* Rows in passes of 16 (one 16-row token tile a launch): the weight is read once a pass. */

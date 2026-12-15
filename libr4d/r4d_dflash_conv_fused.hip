@@ -140,10 +140,12 @@ __device__ __forceinline__ void dflash_conv_had_quant_i8g_body(
 
 template <int TAPS, uint32_t SUB, class CH>
 __global__ __launch_bounds__(kQThr) void dflash_conv_had_quant_i8g_kernel(R4D_DFCQ_PARAMS) {
-    if constexpr (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     dflash_conv_had_quant_i8g_body<TAPS, SUB>(x, delta, base, q, s, T, H, nkb, dpitch, NG,
                                               gshift, blockmask, x_ld, q_ld, s_ld);
-    if constexpr (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_DFCQ_PARAMS
 
@@ -222,11 +224,13 @@ __device__ __forceinline__ void dflash_conv_add_rmsnorm_body(
 
 template <int TAPS, bool WF32, uint32_t THR, class CH>
 __global__ __launch_bounds__(THR) void dflash_conv_add_rmsnorm_kernel(R4D_DFCAN_PARAMS) {
-    if constexpr (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     dflash_conv_add_rmsnorm_body<TAPS, WF32, THR>(src, delta, base, x, w, y, T, H, dpitch, NG,
                                                   gshift, blockmask, eps, wadd, mult,
                                                   s_ld, x_ld, y_ld);
-    if constexpr (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_DFCAN_PARAMS
 

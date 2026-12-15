@@ -103,9 +103,11 @@ __device__ __forceinline__ void ar_run(const ArArgs& A) {
 
 template <class CH>
 __global__ __launch_bounds__(kHd) void attn_dense_rope_kernel(ArArgs A) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     ar_run(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 enum { AR_Q = 0, AR_K, AR_V, AR_CS, AR_POS, AR_CU, AR_OUT };

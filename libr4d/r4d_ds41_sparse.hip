@@ -242,7 +242,9 @@ __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long bl
  * every kernel below that takes it. */
 template <int HS, bool KF8, class CH>
 __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     constexpr int DM = 128, EPB = 256 / HS;
     float* part = (float*)r4d_ds41_sparse_dyn;       /* [H][EPB], HS > 1 */
     /* The wave index through readfirstlane, so a wave's head slice (and its q) is provably uniform
@@ -342,7 +344,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
         }
         if (sub == 0 && j < a.C) srow[j * a.scs] = kp ? ds_round_bf16(acc) : -kDsInf;
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ================================================================== exact top-k by radix select
@@ -526,7 +528,9 @@ template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_kernel(DsTopkArgs a) {
     __shared__ DsSelShared s;
     __shared__ uint32_t cache[kDsCache];
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     for (long m = blockIdx.x; m < a.M; m += gridDim.x) {
         const uint32_t n = (uint32_t)ds_topk_reach(a, m);
         const DsTopkKey get{ a.sc + m * a.sr, a.keep ? a.keep + m * a.kr : nullptr, a.scs, a.kcs, 0,
@@ -543,7 +547,7 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_kernel(DsTopkAr
                 });
         __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* The decode form over long rows. Stage 1: each (chunk, row) keeps its chunk's exact top-K as
@@ -560,7 +564,9 @@ template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split1_kernel(DsSplitArgs a) {
     __shared__ DsSelShared s;
     __shared__ uint32_t cache[kDsCache];
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const int c = blockIdx.x;
     const long m = blockIdx.y;
     const long j0 = (long)c * a.chunk;
@@ -578,7 +584,7 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split1_kernel(D
                              (unsigned long long)(uint32_t)(j0 + (long)i);
             },
             [&](uint32_t tot) { if (threadIdx.x == 0) *cnt = (int)tot; });
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 struct DsCandKey {
@@ -594,7 +600,9 @@ template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split2_kernel(DsSplitArgs a) {
     __shared__ DsSelShared s;
     __shared__ uint32_t cache[kDsCache];
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     for (long m = blockIdx.x; m < a.t.M; m += gridDim.x) {
         const unsigned long long* cr = a.cand + m * a.nch * (long)a.t.K;
         const uint32_t n = (uint32_t)a.nch * (uint32_t)a.t.K;
@@ -613,7 +621,7 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_topk_split2_kernel(D
                 });
         __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ------------------------------------------------------------------ index_candidates */
@@ -650,7 +658,9 @@ template <class CH>
 __global__ __launch_bounds__(kDsSelThreads) void ds41_index_candidates_kernel(DsCandArgs a) {
     __shared__ DsSelShared s;
     __shared__ uint32_t cache[kDsCache];
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const long nb = ((long)a.C + a.block - 1) / a.block;
     for (long m = blockIdx.x; m < a.M; m += gridDim.x) {
         const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
@@ -672,7 +682,7 @@ __global__ __launch_bounds__(kDsSelThreads) void ds41_index_candidates_kernel(Ds
                 [&](uint32_t) {});
         __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ================================================================== attn_sparse_sink */
@@ -715,7 +725,9 @@ template <int HG, int DS, bool LF8, class CH>
 __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a) {
     constexpr int D = kDsAttnD, NW = 8, DPT = D / DS / 256;
     static_assert(DPT == 1 || DPT == 2, "one or two columns a thread");
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const uint16_t** kp = (const uint16_t**)r4d_ds41_sparse_dyn;
     float* sp = (float*)(r4d_ds41_sparse_dyn + (long)a.nkp * 8);
     float* smx = sp + (long)HG * a.nkp;
@@ -890,7 +902,7 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
         }
         __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ================================================================== attn_sparse_sink, decode band
@@ -1154,7 +1166,9 @@ __device__ __forceinline__ uint4 ds_tile_cvt(uint4 r, uint32_t s, int lc, bool f
 
 template <int HG, int NT, int DPT, int P, bool PVD, bool LF8, class CH>
 __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     constexpr int D = kDsAttnD, NW = NT / 32, NCG = D / DPT, TK = NT / 64;
     constexpr int NHP = (NT / NCG) < HG ? (NT / NCG) : HG;   /* head parts in PV */
     constexpr int HPT = HG / NHP;                           /* heads a PV thread */
@@ -1399,7 +1413,7 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
             }
         }
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ================================================================== attn_sparse_sink on WMMA

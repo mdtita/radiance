@@ -96,11 +96,13 @@ __device__ __forceinline__ void idx_pool_gated_body(IDX_POOL_PARAMS) {
 template <int GPW, bool IMROPE, bool FP8, class CH>
 __global__ __launch_bounds__(kThreads)
 void idx_pool_gated_kernel(IDX_POOL_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     idx_pool_gated_body<GPW, IMROPE, FP8>(k, wv, wg, ape, gain, pos, page, cache, out, W, k_ld,
                                           out_ld, cache_pitch, pages, pos_ld, rd, eps, theta,
                                           sec_h, sec_w, gain_bf16, q8, qs, q_ld, qs_ld, norm, i8);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef IDX_POOL_PARAMS
 

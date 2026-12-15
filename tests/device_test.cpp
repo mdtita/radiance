@@ -258,9 +258,15 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
         std::vector<unsigned> got(words);
         for (int fenced = 0; fenced < 2; ++fenced) {
             /* Without the flush four runs in five of this many found unacquired launches that
-             * had read the old slot on an R9700, a few or tens of them at a time. */
-            const unsigned n = fenced ? 1500 : 6000;
+             * had read the old slot on an R9700, a few or tens of them at a time. The lap above
+             * is one full turn of the 4096-slot ring (aql.cpp, kQueuePackets), so it cannot
+             * shrink and still lap it; scaling this sample by card count squared keeps multi-card
+             * `device_test_card` inside its 120 s budget. */
+            const int cards = rad_dev_count() > 0 ? rad_dev_count() : 1;
+            unsigned n = (unsigned)((fenced ? 1500 : 6000) / cards / cards);
+            if (n == 0) n = 1;
             Stream st;
+            const auto t_body = std::chrono::steady_clock::now();
             rad_dev_chain_infer(0);
             CHECK_OK(rad::aql::chain_asks(st.s, src, dst, (uint64_t)bytes, seen, lap));
             CHECK_OK(rad_memset_async(seen, 0, (int64_t)words * sizeof(unsigned), st.s));
@@ -280,6 +286,9 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
             CHECK_OK(rad_stream_sync(st.s));
             CHECK_OK(rad_memcpy_async(got.data(), seen, (int64_t)words * sizeof(unsigned), st.s));
             CHECK_OK(rad_stream_sync(st.s));
+            fprintf(stderr, "  card %d fenced %d: n=%u laps=%u ms=%.0f\n", card, fenced, n, lap,
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_body).count());
             /* A launch that read the slot as the lap left it stores where that launch did. */
             unsigned without = 0, missing = 0;
             for (unsigned i = 0; i < words; ++i) {

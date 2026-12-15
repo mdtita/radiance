@@ -211,7 +211,9 @@ constexpr int mr_pd() { return MT * R >= 24 ? 1 : (MT * R >= 8 ? 2 : 4); }
 template <int T, int H, int R, int MT, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
     using Q = Gg<T>;
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     static_assert(H == 1 || H == 2 || H == 4 || H == 8, "row slots a wave");
     constexpr int LPR = 32 / H, VPS = 32 * LPR, PD = mr_pd<MT, R>();
     extern __shared__ __attribute__((aligned(16))) float mr_xs[];
@@ -321,7 +323,7 @@ __global__ __launch_bounds__(kMrThreads) void gg_mr_kernel(GgMrArgs A) {
             if (i == 0 && m < mc && n < A.N) gg_put((OT*)A.y + (long long)(m0 + m) * A.y_ld + n, v);
         }
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ------------------------------------------------------------------ forms

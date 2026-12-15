@@ -297,13 +297,15 @@ __device__ __forceinline__ void qsa_work_pool_tail_body(QSA_FRONT_PARAMS) {
 template <int GPW, bool IMROPE, bool FP8, bool NORM, bool FULL_TAIL, class CH>
 __global__ __launch_bounds__(kThreads)
 void qsa_work_pool_tail_kernel(QSA_FRONT_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qsa_work_pool_tail_body<GPW, IMROPE, FP8, NORM, FULL_TAIL>(
         k, pos, cu, state, sidx, bt, wv, wg, ape, gain, rope, page, bpos, nc, cache, key_gain,
         done_ctr, T, n, ratio, ring, seqs, slots, W, rd, eps, theta, sec_h, sec_w, k_ld, s_slot,
         s_row, sidx_ld, bt_ld, bstep, rplane, cache_pitch, pages, gain_bf16, key_eps,
         key_gain_bf16, norm, i8);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef QSA_FRONT_PARAMS
 

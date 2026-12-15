@@ -96,10 +96,12 @@ __device__ __forceinline__ void ihc_pre_body(
 // adds to step off the full-card cliff (r4d_cliff_rows: 16 waves a row lands every 128th M on it).
 template <int HC, bool POST, bool VEC, class CH>
 __global__ __launch_bounds__(kThreads) void ihc_pre_kernel(R4D_IHC_PRE_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     if (blockIdx.x < M)
         ihc_pre_body<HC, POST, VEC>(h, fn, scale, base, x, post, n, eps, heps, pmag, hp, fp, xp, pp);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // rmsnorm_ihc_junction: `[add] -> rmsnorm -> ihc_post -> [ihc_pre -> rmsnorm]` a token row a
@@ -143,9 +145,11 @@ template <int HC, bool POST, bool TAIL, bool ADD, class CH>
 __global__ __launch_bounds__(kThreads) void ihc_junction_kernel(
     uint16_t* __restrict__ a, const uint16_t* __restrict__ b, JuncRow r, uint64_t ap, uint64_t bp,
     uint64_t pp, uint64_t hp, uint64_t xnp, uint64_t yp, uint64_t xp, uint32_t M) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     if (blockIdx.x < M) ihc_junction_body<HC, POST, TAIL, ADD>(a, b, r, ap, bp, pp, hp, xnp, yp, xp);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 // h[j][i] = bf16(post[j] * y[i] + h[j][i]). The product is its own f32 rounding, as libref's.
 // Eight columns of every stream a thread when rows and pointers allow 16-byte accesses.
@@ -198,9 +202,11 @@ template <bool VEC, class CH>
 __global__ __launch_bounds__(256) void ihc_post_kernel(
     const uint16_t* __restrict__ y, const float* __restrict__ post, uint16_t* __restrict__ h,
     uint32_t n, uint32_t hc, uint64_t yp, uint64_t pp, uint64_t hp) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     ihc_post_body<VEC>(y, post, h, n, hc, yp, pp, hp);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // y = bf16(a * sigmoid(g)).
@@ -235,9 +241,11 @@ template <bool VEC, class CH>
 __global__ __launch_bounds__(256) void gate_mul_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ g, uint16_t* __restrict__ y,
     uint32_t n, uint64_t ap, uint64_t gp, uint64_t yp) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     gate_mul_body<VEC>(a, g, y, n, ap, gp, yp);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 bool ihc_bf16(const RadTensor* t) { return t && t->dtype == RAD_BF16; }

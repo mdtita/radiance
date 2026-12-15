@@ -213,10 +213,12 @@ __device__ __forceinline__ void r4d_qk_norm_rope_gate_body(R4D_QK_NORM_ROPE_GATE
 template <int HD, int KV, class CH>
 __global__ __launch_bounds__(256)
 void r4d_qk_norm_rope_gate_kernel(R4D_QK_NORM_ROPE_GATE_PARAMS) {
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   r4d_qk_norm_rope_gate_body<HD, KV>(QG, K, QO, KO, GO, WQ, WK, CS, POS, cs_rows, nq, nkv, rot, eps,
                                      wadd, qg_pitch, k_pitch, cs_f32, pos_i64, w_f32, kvs);
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 #undef R4D_QK_NORM_ROPE_GATE_PARAMS
 

@@ -285,9 +285,11 @@ __global__ __launch_bounds__(R4D_W4A8_BOUNDS(NPW)) void r4dchain_gemm_w4a8_nt_m6
     const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
     const float* __restrict__ Asum, __hip_bfloat16* __restrict__ C,
     int M, int K, int N, int WV, int SK) {
-  r4d_chain_wait_vec();
+  R4dChainRec rec{};
+  const bool found = r4d_chain_load(&rec);
+  if (found) r4d_chain_wait_vec(rec);
   r4d_gemm_wa8_nt_m64_body<4, MT, NPW, NT, ASYM>(A, Ascale, Wq, Ws, Asum, C, M, K, N, WV, SK);
-  r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 template <int MT, int NPW, bool NT>
@@ -303,9 +305,11 @@ __global__ __launch_bounds__(R4D_W8A8_BOUNDS(MT, NPW)) void r4dchain_gemm_w8a8_n
     const signed char* __restrict__ A, const float* __restrict__ Ascale,
     const unsigned* __restrict__ Wq, const unsigned short* __restrict__ Ws,
     __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK) {
-  r4d_chain_wait_vec();
+  R4dChainRec rec{};
+  const bool found = r4d_chain_load(&rec);
+  if (found) r4d_chain_wait_vec(rec);
   r4d_gemm_wa8_nt_m64_body<8, MT, NPW, NT, false>(A, Ascale, Wq, Ws, nullptr, C, M, K, N, WV, SK);
-  r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 void r4d_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum, long c,

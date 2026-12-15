@@ -221,9 +221,11 @@ __device__ __forceinline__ void ws_run(const WsArgs& A) {
 
 template <int G, class CH>
 __global__ __launch_bounds__(kThreads) void attn_window_small_kernel(WsArgs A) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     ws_run<G>(A);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 enum { WS_Q = 0, WS_KV, WS_BT, WS_SU, WS_KD, WS_VD, WS_CU, WS_OUT };

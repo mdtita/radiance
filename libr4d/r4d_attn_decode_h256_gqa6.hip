@@ -995,10 +995,12 @@ template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
 void r4dchain_attn_splitkv_combine_vec(const R4DArgs a, int splits, int tile)
 {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, 0, 0, ROT>(a, splits, tile,
                                                                            R4DGateQuant{});
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 template<int HEAD_DIM, int CHAINS, int PF16, int JPB, int WIN = 0, int GQ = 1, int ROT = 0>
 __global__ __launch_bounds__(32 * JPB)
@@ -1015,9 +1017,11 @@ __global__ __launch_bounds__(32 * JPB)
 void r4dchain_attn_splitkv_combine_vec_gq(const R4DArgs a, int splits, int tile,
                                           const R4DGateQuant gq)
 {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     splitkv_combine_vec_body<HEAD_DIM, CHAINS, PF16, JPB, WIN, GQ, 0, ROT>(a, splits, tile, gq);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // Merge. PF16=1 reads normalised f16 partials and folds l into the weight; PF16=0 reads
@@ -1190,9 +1194,11 @@ template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int ROT = 0>
 __global__ __launch_bounds__(HEAD_DIM)
 void r4dchain_attn_splitkv_combine(const R4DArgs a, int splits, int tile)
 {
-    r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, 0, 0, ROT>(a, splits, tile, R4DGateQuant{});
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 template<int HEAD_DIM, int CHAINS, int PF16, int WIN = 0, int GQ = 1, int ROT = 0>
 __global__ __launch_bounds__(HEAD_DIM)
@@ -1206,9 +1212,11 @@ __global__ __launch_bounds__(HEAD_DIM)
 void r4dchain_attn_splitkv_combine_gq(const R4DArgs a, int splits, int tile,
                                       const R4DGateQuant gq)
 {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     splitkv_combine_body<HEAD_DIM, CHAINS, PF16, WIN, GQ, 0, ROT>(a, splits, tile, gq);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // ---- host helpers shared by the paged decode dispatches -----------------------------------------

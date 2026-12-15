@@ -187,9 +187,11 @@ __global__ __launch_bounds__(64) void kv_store_i4r_kernel(R4D_KVR_PARAMS) {
 }
 template <int HD, int BITS, int STREAMED>
 __global__ __launch_bounds__(64) void r4dchain_kv_store_i4r(R4D_KVR_PARAMS) {
-    r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     kv_store_i4r_body<HD, BITS, STREAMED>(R4D_KVR_ARGS);
-    r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef R4D_KVR_ARGS
 #undef R4D_KVR_PARAMS
@@ -632,7 +634,9 @@ template <uint32_t C, class CH = R4dUnchained>
 __global__ __launch_bounds__(kThreads) void logits_gemm_cols_k256_kernel(
     const uint16_t* __restrict__ a, const uint16_t* __restrict__ w, float* __restrict__ c,
     uint32_t M, uint32_t N, uint32_t a_ld, uint32_t c_ld) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint32_t j0 = (blockIdx.x * kWaves + wave) * C;
     if (j0 < N) {
@@ -663,7 +667,7 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_k256_kernel(
             }
         }
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 static int logits_gemm_bf16_cols_emit(long a, long w, long c, int M, int K, int N, int a_ld,

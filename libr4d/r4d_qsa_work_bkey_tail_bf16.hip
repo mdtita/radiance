@@ -228,12 +228,14 @@ __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
 
 template <int N, int GPW, bool WF32, class CH>
 __global__ __launch_bounds__(N) void qsa_work_bkey_tail_kernel(QBT_PARAMS) {
-    if constexpr (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     qsa_work_bkey_tail_body<N, GPW, WF32>(
         k, pos, cu, state, sidx, bt, w_norm, rope, page, bpos, nc, cache,
         T, ring, seqs, slots, W, rd, eps, wadd, theta, rdiv, mode_id, sec0, sec1, sec2, yarn,
         k_ld, s_slot, s_row, sidx_ld, bt_ld, bstep, rplane, cache_pitch, pages);
-    if constexpr (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef QBT_PARAMS
 

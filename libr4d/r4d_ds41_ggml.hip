@@ -1145,7 +1145,9 @@ __device__ __forceinline__ void gg_row(const GgGemvArgs& A, const uint8_t* wb, c
 template <int T, int RPW, bool MOE, typename OT, class CH = R4dUnchained>
 __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
     using Q = Gg<T>;
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
     __shared__ int s_nlive;
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
@@ -1246,7 +1248,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
             }
         }
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* r4d_ds41_ggml_mr.hip (the decode band's multi-row form) includes this file up to here with
@@ -2158,7 +2160,9 @@ template <int T, int RPW, int UF, int NW, int XMX, bool DOT = false, class CH = 
 __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
     using Q = Gg<T>;
     constexpr int NT = NW * 32;
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
     const int tid = (int)threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int ne = A.n_expert, TT = A.T;
@@ -2254,7 +2258,7 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
         }
     }
     if (ns == 0) {                                       /* block-uniform */
-        if (CH::on) r4d_chain_done();
+        if (found) r4d_chain_done(rec);
         return;
     }
     const int TPS = (A.N + RPW - 1) / RPW;               /* tasks a segment */
@@ -2361,7 +2365,7 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
         }
         s = s2;
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ================================================================== tiled (prefill) */
@@ -3388,7 +3392,9 @@ __global__ __launch_bounds__(kGgThreads) void gg_embed_kernel(const int32_t* tok
                                                               long long x_ld, int M, int E, int V,
                                                               long long voff, float mult) {
     using Q = Gg<T>;
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     extern __shared__ __attribute__((aligned(16))) uint8_t gg_smem[];
     gg_load_table<T>(gg_smem);
     __syncthreads();
@@ -3416,7 +3422,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_embed_kernel(const int32_t* tok
             });
         }
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* ================================================================== host side */

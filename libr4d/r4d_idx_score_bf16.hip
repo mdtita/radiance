@@ -230,19 +230,23 @@ void idx_score_kernel(IDX_SCORE_PARAMS) {
      * (see IdxScoreMeta). */
     const IdxScoreMeta meta = idx_score_meta(q, gate, key, bt, cu, nc, out, nseq, cols, out_cols,
                                             pages, q_ld, gate_ld, key_ld, bt_ld, out_ld, wscale);
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     idx_score_body(q, gate, key, bt, cu, nc, out, nseq, cols, out_cols, pages, q_ld, gate_ld,
                    key_ld, bt_ld, out_ld, wscale, meta);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <class CH>
 __global__ __launch_bounds__(kTWaves * kWave)
 void idx_score_tile_kernel(IDX_SCORE_PARAMS, int M) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     idx_tile_body(q, gate, key, bt, cu, nc, out, nseq, cols, out_cols, pages, q_ld, gate_ld,
                   key_ld, bt_ld, out_ld, wscale, M);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef IDX_SCORE_PARAMS
 

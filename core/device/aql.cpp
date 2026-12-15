@@ -1638,9 +1638,13 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int rel = ((fence & kFenceReleaseSystem) || has_ride) ? HSA_FENCE_SCOPE_SYSTEM
                                                                 : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. Also keep the bit once
-     * `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg slot. */
-    const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
+     * the bit, since its completion must cover everything before it. `asked` keeps it too: the
+     * record names the pre-increment `chain_issued`, and this kernel's own blocks are counted
+     * below, so only a kernel the ring or the host did not ask for may run unacquired. Also keep
+     * the bit once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live
+     * kernarg slot. */
+    const bool keep = !(chain && s->prev_chained && !asked && !s->plain_inflight &&
+                        !p->completion_signal.handle &&
                         !(s->peer_inflight && card_shared(s)) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
@@ -1788,7 +1792,7 @@ struct PlayRun {
          * start early (it touched nothing in flight) adds nothing to the counter, so a chained
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
-        if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
+        if (chain && s->prev_chained && !asked && !s->plain_inflight && !foreign && !done.handle) ordered = false;
         /* Nor behind a collective on a shared card, which covers a chained overlap as well: its
          * prologue waits for blocks that may be the collective's. */
         if (chain && s->peer_inflight && card_shared(s)) ordered = true;

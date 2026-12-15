@@ -94,7 +94,9 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaTile;
     const int tid  = (int)threadIdx.x;
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
 
     const int nh = HEADS > 0 ? HEADS : heads;   /* folded away when templated */
     const int nr = RANK  > 0 ? RANK  : rank;
@@ -153,7 +155,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
 
         __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <class CH = R4dUnchained>
@@ -163,7 +165,9 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
     int M, int rows_per_block, int heads, int hd, int rank,
     long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
     long o_rs, long o_hs) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaTile;
     const int tid  = (int)threadIdx.x;
@@ -219,7 +223,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
 
         __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* The prefill form (M >= kVhaWmmaMinRows, 16/32/64 heads, head_dim a multiple of 64): out^T = x^T mix^T
@@ -779,7 +783,9 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u, float* __restrict__ part,
     int M, int rows_per_block, int heads, int hd, int rank,
     long x_rs, long x_hs, long u_rs, long u_ds, long p_rs, long p_hs) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaHalf;
     const int tid  = (int)threadIdx.x;
@@ -807,7 +813,7 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_kernel(
         }
         if (m + 1 < m_end) __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <class CH = R4dUnchained>
@@ -815,7 +821,9 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ v, const float* __restrict__ part,
     uint16_t* __restrict__ out, int M, int rows_per_block, int heads, int hd, int rank,
     long x_rs, long x_hs, long v_rs, long v_ds, long p_rs, long p_hs, long o_rs, long o_hs) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaHalf;
     const int tid  = (int)threadIdx.x;
@@ -844,7 +852,7 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
         }
         if (m + 1 < m_end) __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* Both forms share the geometry checks; `part` is the f32 slab the world adds. */

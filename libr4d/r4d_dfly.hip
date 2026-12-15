@@ -94,9 +94,11 @@ __device__ __forceinline__ void dfly_sel_body(DflySel p) {
 // CH `r4dchain`: the chained form (r4d_chain.h); the body's early return stays inside it.
 template <class CH>
 __global__ __launch_bounds__(kDfThreads) void dfly_sel_kernel(DflySel p) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     dfly_sel_body(p);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 bool df_i32(const RadTensor* t) { return t && t->dtype == RAD_I32; }

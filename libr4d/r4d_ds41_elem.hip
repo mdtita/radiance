@@ -439,12 +439,14 @@ template <class CH>
 __global__ __launch_bounds__(256) void token_map_kernel(const int32_t* ids, long is,
                                                         const int32_t* tab, long ts, int32_t* y,
                                                         long ys, long M, long nv) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     for (long m = (long)blockIdx.x * 256 + threadIdx.x; m < M; m += (long)gridDim.x * 256) {
         const long id = ids[m * is];
         y[m * ys] = id < 0 || id >= nv ? -1 : tab[id * ts];
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 int token_map_body(const RadArgs* a, RadStream stream) {
@@ -475,7 +477,9 @@ __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, lon
                                                           const float* w, long wst, uint16_t* out,
                                                           long op, int n, long rows, float eps,
                                                           float ge, const int32_t* mask) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     __shared__ float red[3][8];
     __shared__ float gate_s;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, s = blockIdx.x;
@@ -526,7 +530,7 @@ __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, lon
         for (int i = tid; i < n; i += 256) orow[i] = ds_bf16(ds_bf(hr[i]) + g * ds_bf(vr[i]));
         __syncthreads();
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 int stream_gate_body(const RadArgs* a, RadStream stream) {
@@ -577,9 +581,11 @@ __device__ __forceinline__ void rope_rows_run(DS_ROPE_ROWS_PARAMS) {
 }
 template <class CH>
 __global__ __launch_bounds__(256) void rope_rows_kernel(DS_ROPE_ROWS_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     rope_rows_run(x, xp, cs, cp, cst, pos, ps, M, tab_rows, hd, half, off, pairs, gptj, sign);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_ROPE_ROWS_PARAMS
 
@@ -666,7 +672,9 @@ __device__ __forceinline__ float roundtrip(float v, float scale, int fmt) {
 template <int B, class CH>
 __global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, long xp, int n, long rows,
                                                           int fmt, int sc) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     const int col = blockIdx.x * 256 + threadIdx.x;
     const bool in = col < n;
     for (long r = blockIdx.y; r < rows; r += gridDim.y) {
@@ -677,7 +685,7 @@ __global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, long xp, 
         const float amax = r4d_xor_max<B>(a);
         if (in) row[col] = ds_bf16(roundtrip(v, block_scale(amax, fmt, sc), fmt));
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 #define DS_QUANT_SERIAL_PARAMS                                                                     \
@@ -695,9 +703,11 @@ __device__ __forceinline__ void quant_serial_run(DS_QUANT_SERIAL_PARAMS) {
 }
 template <class CH>
 __global__ __launch_bounds__(256) void quant_serial_kernel(DS_QUANT_SERIAL_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     quant_serial_run(x, xp, n, block, rows, fmt, sc);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_QUANT_SERIAL_PARAMS
 
@@ -938,7 +948,9 @@ template <int HC, int R, int WV, int TS, class CH>
 __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, long hp,
                                                             const float* fn, long fp, float* part,
                                                             int width, int chunks, long rows) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
     const int c0 = chunk * kMixCols;
@@ -1011,7 +1023,7 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
             }
         }
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 #define DS_MIX_FINISH_PARAMS                                                                       \
@@ -1060,9 +1072,11 @@ __device__ __forceinline__ void mix_finish_run(DS_MIX_FINISH_PARAMS) {
 }
 template <int HC, class CH>
 __global__ __launch_bounds__(128) void mix_finish_kernel(DS_MIX_FINISH_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     mix_finish_run<HC>(part, chunks, o, rows);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_MIX_FINISH_PARAMS
 
@@ -1097,9 +1111,11 @@ __device__ __forceinline__ void mix_fused_run(DS_MIX_FUSED_PARAMS) {
 }
 template <int HC, class CH>
 __global__ __launch_bounds__(128) void mix_fused_kernel(DS_MIX_FUSED_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     mix_fused_run<HC>(h, hp, fn, fp, chunks, o, rows);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_MIX_FUSED_PARAMS
 
@@ -1213,9 +1229,11 @@ __device__ __forceinline__ void collapse_run(DS_COLLAPSE_PARAMS) {
 }
 template <class CH>
 __global__ __launch_bounds__(256) void collapse_kernel(DS_COLLAPSE_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     collapse_run(h, hp, pre, pp, ps, x, xp, n, hc, rows);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_COLLAPSE_PARAMS
 
@@ -1243,9 +1261,11 @@ __device__ __forceinline__ void collapse_vec_run(DS_COLLAPSE_VEC_PARAMS) {
 }
 template <class CH>
 __global__ __launch_bounds__(256) void collapse_vec_kernel(DS_COLLAPSE_VEC_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     collapse_vec_run(h, hp, pre, pp, ps, x, xp, n, hc, rows);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_COLLAPSE_VEC_PARAMS
 
@@ -1302,9 +1322,11 @@ __device__ __forceinline__ void softmax_pool_run(DS_SOFTMAX_POOL_PARAMS) {
 }
 template <class CH>
 __global__ __launch_bounds__(256) void softmax_pool_kernel(DS_SOFTMAX_POOL_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     softmax_pool_run(st, sp, out, op, page, pgs, n, ratio, W);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_SOFTMAX_POOL_PARAMS
 
@@ -1348,9 +1370,11 @@ __device__ __forceinline__ void entry_store_run(DS_ENTRY_STORE_PARAMS) {
 }
 template <class CH>
 __global__ __launch_bounds__(256) void entry_store_kernel(DS_ENTRY_STORE_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     entry_store_run(x, xp, page, pgs, cache, blocks, n, W);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_ENTRY_STORE_PARAMS
 
@@ -1379,9 +1403,11 @@ __device__ __forceinline__ void entry_store_fp8_run(DS_ENTRY_STORE_FP8_PARAMS) {
 }
 template <class CH>
 __global__ __launch_bounds__(256) void entry_store_fp8_kernel(DS_ENTRY_STORE_FP8_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     entry_store_fp8_run(x, xp, page, pgs, cache, blocks, n, ne, f, W);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_ENTRY_STORE_FP8_PARAMS
 
@@ -1539,10 +1565,12 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
 }
 template <int OWN, int SCORE, bool VariableLen, class CH>
 __global__ __launch_bounds__(128) void router_scored_kernel(DS_ROUTER_SCORED_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     router_scored_run<OWN, SCORE, VariableLen>(logits, lp, bias, bp, bias_vl, bpv, mask, mp, ids, ip,
                                                weights, wp, m, ne, k, norm, factor);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_ROUTER_SCORED_PARAMS
 
@@ -1684,10 +1712,12 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
 }
 template <class CH>
 __global__ __launch_bounds__(256) void embed_planes_kernel(DS_EMBED_PLANES_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     embed_planes_run(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G, V, voff,
         mult, M);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_EMBED_PLANES_PARAMS
 
@@ -1886,9 +1916,11 @@ __device__ __forceinline__ void norm_rope_rt_run(DS_NORM_ROPE_RT_PARAMS) {
 }
 template <bool WF32, uint32_t THR, class CH>
 __global__ __launch_bounds__(THR) void norm_rope_rt_kernel(DS_NORM_ROPE_RT_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     norm_rope_rt_run<WF32, THR>(x, x_ld, w, y, y_ld, n, eps, wadd, mult, M, r, block, fmt, sc);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_NORM_ROPE_RT_PARAMS
 
@@ -1898,7 +1930,9 @@ __global__ __launch_bounds__(THR) void norm_rope_rt_kernel(DS_NORM_ROPE_RT_PARAM
 template <int B, class CH>
 __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int n, long rows,
                                                       FzRope r, int fmt, int sc) {
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     const int col = blockIdx.x * 256 + threadIdx.x;
     const bool in = col < n;
     const int hh = col / r.hd, d = col - hh * r.hd - r.off;
@@ -1922,7 +1956,7 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int 
         const float amax = r4d_xor_max<B>(a);
         if (in) row[col] = ds_bf16(roundtrip(v, block_scale(amax, fmt, sc), fmt));
     }
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 /* mhc_collapse_rmsnorm: rmsnorm's grid and width. A thread owns columns i = tid + k*THR (the norm's
@@ -2004,10 +2038,12 @@ __device__ __forceinline__ void collapse_norm_run(DS_COLLAPSE_NORM_PARAMS) {
 }
 template <bool WF32, uint32_t THR, int HCM, class CH>
 __global__ __launch_bounds__(THR) void collapse_norm_kernel(DS_COLLAPSE_NORM_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     collapse_norm_run<WF32, THR, HCM>(h, hp, pre, pp, pst, x, x_ld, w, y, y_ld, n, hc, eps, wadd,
         mult, M);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_COLLAPSE_NORM_PARAMS
 
@@ -2107,10 +2143,12 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
 }
 template <bool WF32, uint32_t THR, int HCM, class CH>
 __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(DS_POST_COLLAPSE_NORM_PARAMS) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     post_collapse_norm_run<WF32, THR, HCM>(xin, xp, h, hp, post, ptp, comb, cbp, out, op, pre, pp,
         pst, x, x_ld, w, y, y_ld, n, hc, eps, wadd, mult, M);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 #undef DS_POST_COLLAPSE_NORM_PARAMS
 

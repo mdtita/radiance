@@ -50,7 +50,9 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
     unsigned int* __restrict__ seq_ctrs, int n16, int slot_stride16, int rank,
     int drain, int acq, int pub, long long* gate, unsigned int* gate_ctr) {
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   constexpr int NPEERS = WS - 1;
   // The reduce holds WS source words live per output word, so the 2x unroll spills at ws=8.
   constexpr int RU = (WS <= 4) ? 2 : 1;
@@ -114,7 +116,7 @@ __global__ void r4d_ar_oneshot_wide_exact_kernel(
     }
     for (; k < end; k += nt) out4[k] = ar_vsum<T, LANES, WS>(src, k);
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // The same one-shot with the gated residual write as its epilogue, bf16 only. `y` is the message
@@ -137,7 +139,9 @@ __global__ void r4d_ar_hc_write_wide_kernel(
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
@@ -190,7 +194,7 @@ __global__ void r4d_ar_hc_write_wide_kernel(
     r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
                          reinterpret_cast<const unsigned short*>(&v));
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // The same write with the MoE gather as its prologue, bf16 only; the four-rank form of the two-rank
@@ -214,7 +218,9 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
     int hc, long irow, long hrow, int slot_stride16, int rank, int drain, int acq, int pub,
     R4dArGather G, const int* __restrict__ inv, long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
 
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
@@ -288,7 +294,7 @@ __global__ void r4d_ar_gather_hc_write_wide_kernel(
     r4d_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
                          reinterpret_cast<const unsigned short*>(&v));
   }
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // ---- The register form of the two four-rank fused writes, for decode and verify steps: every
@@ -408,7 +414,9 @@ __global__ void r4d_ar_hc_write_wide_reg_kernel(
     long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
   r4d_ar_wide_link_wake<WS>(peers);
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x;
   __shared__ unsigned int s_seq, s_slot;
   const long long gate_word = r4d_ar_link_word(gate, (unsigned int)tid);
@@ -441,7 +449,7 @@ __global__ void r4d_ar_hc_write_wide_reg_kernel(
   if (live)
     r4d_ar_wide_reg_finish<WS>(y4, my_base, h, k, row, i0, n, hc, hrow, parity, rank,
                                slot_stride16, v, pre);
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // The gather's write in the register form: the LDS slot table as the table form of
@@ -456,7 +464,9 @@ __global__ void r4d_ar_gather_hc_write_wide_reg_kernel(
     R4dArGather G, long long* gate, unsigned int* gate_ctr) {
   constexpr int NPEERS = WS - 1;
   r4d_ar_wide_link_wake<WS>(peers);
-  if (CH::on) r4d_chain_wait();
+  R4dChainRec rec{};
+  const bool found = CH::on && r4d_chain_load(&rec);
+  if (found) r4d_chain_wait(rec);
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   __shared__ unsigned int s_seq, s_slot;
   __shared__ int   s_i[R4D_ARG_ROWS * R4D_ARG_SLOTS];
@@ -514,7 +524,7 @@ __global__ void r4d_ar_gather_hc_write_wide_reg_kernel(
   if (live)
     r4d_ar_wide_reg_finish<WS>(y4, my_base, h, k, row, i0, n, hc, hrow, parity, rank,
                                slot_stride16, v, pre);
-  if (CH::on) r4d_chain_done();
+  if (found) r4d_chain_done(rec);
 }
 
 // --- host side ---

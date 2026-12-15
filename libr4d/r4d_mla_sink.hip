@@ -791,19 +791,23 @@ __global__ __launch_bounds__(HG * 128) void mla_sink_rows(
         sink_spans(pro, m, threadIdx.x, HG * 128, span_pages);
         __syncthreads();
     }
-    if (CH::on) r4d_chain_wait_vec();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait_vec(rec);
     mla_sink_rows_body<HG, WIDE, KV8, SEL, FUSED, KB, LAST_REDUCE>(q, qrot, kv, bt, used, cu, len,
                                                                    sinks, out, scratch, ctr, m, pro,
                                                                    span_pages);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 template <class CH>
 __global__ __launch_bounds__(128) void merge_sink(const float* scratch, const float* sinks,
                                                   uint16_t* out, SinkMeta m) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     merge_sink_body(scratch, sinks, out, m);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 int sink_shift(bool sel, long window) { return !sel && window > 0 ? kShiftWindow : kShiftFull; }

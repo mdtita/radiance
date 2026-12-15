@@ -126,9 +126,11 @@ __device__ __forceinline__ void engram_ids_body(EngramIds p, void* __restrict__ 
 template <bool I64, class CH>
 __global__ __launch_bounds__(256) void engram_ids_kernel(EngramIds p, void* __restrict__ ids_,
                                                          int32_t* __restrict__ mask) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     engram_ids_body<I64>(p, ids_, mask);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // The window after the step; one thread a sequence, the old ids copied out before any is written.
@@ -167,9 +169,11 @@ __device__ __forceinline__ void engram_state_body(EngramIds p) {
 
 template <class CH>
 __global__ __launch_bounds__(64) void engram_state_kernel(EngramIds p) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     engram_state_body(p);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 __device__ __forceinline__ const uint8_t* eg_wtab_at(const void* const* tab, size_t stride0,
@@ -251,9 +255,11 @@ template <bool I64, class CH>
 __global__ __launch_bounds__(256) void engram_ids_multi_kernel(EngramIdsMulti p,
                                                                void* __restrict__ ids_,
                                                                int32_t* __restrict__ mask) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     engram_ids_multi_body<I64>(p, ids_, mask);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // A gain or gate weight as f32: bf16 (the checkpoint's) or f32 (the plugin's declared form).
@@ -321,9 +327,11 @@ template <typename WT, class CH>
 __global__ __launch_bounds__(256) void engram_norm_kernel(
     const uint16_t* __restrict__ e, const WT* __restrict__ gain, uint16_t* __restrict__ y,
     uint32_t M, uint32_t heads, uint32_t n, float eps, uint64_t ep, uint64_t yp) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     engram_norm_body<WT>(e, gain, y, M, heads, n, eps, ep, yp);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // A workgroup-wide sum of K values: lanes through r4d_xor_sum, waves through LDS in wave order.
@@ -459,10 +467,12 @@ __global__ __launch_bounds__(kEgThreads) void engram_gate_kernel(
     const WT* __restrict__ wq, const WT* __restrict__ wv,
     const WT* __restrict__ wb, uint16_t* __restrict__ h, uint32_t n, float eps,
     float inv_sqrt_n, uint64_t kp, uint64_t vp, uint64_t hp, uint32_t vec) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     engram_gate_body<HC, WT>(key, val, mask, wk, wq, wv, wb, h, n, eps, inv_sqrt_n, kp, vp, hp,
                              vec);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 // engram_gate -> ihc_pre -> rmsnorm [-> had_quant_act_i8g] in one 512-thread workgroup/row.
@@ -631,9 +641,11 @@ __device__ __forceinline__ void engram_gate_ihc_attn_body(EngramGateRow<WT> eg,
 template <int HC, bool POST, typename WT, class CH>
 __global__ __launch_bounds__(r4d_ihc::kThreads) void engram_gate_ihc_attn_kernel(
     EngramGateRow<WT> eg, r4d_ihc::JuncRow jr, uint32_t M) {
-    if (CH::on) r4d_chain_wait();
+    R4dChainRec rec{};
+    const bool found = CH::on && r4d_chain_load(&rec);
+    if (found) r4d_chain_wait(rec);
     if (blockIdx.x < M) engram_gate_ihc_attn_body<HC, POST, WT>(eg, jr);
-    if (CH::on) r4d_chain_done();
+    if (found) r4d_chain_done(rec);
 }
 
 bool eg_bf16(const RadTensor* t) { return t && t->dtype == RAD_BF16; }
