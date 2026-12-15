@@ -204,6 +204,7 @@ REF_OP_DECL(ref_attn_dense);
 REF_OP_DECL(ref_attn_dense_rope);
 REF_OP_DECL(ref_attn_cross);
 REF_OP_DECL(ref_table_add);
+REF_OP_DECL(ref_row_rms);
 REF_OP_DECL(ref_mix_rows);
 REF_OP_DECL(ref_chan_stats);
 /* Unlimited-OCR's SAM tower: windowed attention with decomposed relative position

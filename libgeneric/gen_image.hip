@@ -139,6 +139,25 @@ __global__ __launch_bounds__(kT) void table_add_kernel(
     }
 }
 
+// ---------------------------------------------------------------------------- row_rms
+// s[r] = sqrt(sum_n x[r, n]^2 / n + eps): the root-mean-square a normalising op would have divided
+// the row by, kept as a value of its own. One workgroup a row, the sum of squares in f32.
+__global__ __launch_bounds__(kT) void row_rms_kernel(
+    const uint16_t* __restrict__ x, float* __restrict__ s, int n, float eps, int x_ld) {
+    __shared__ float sh[kT / 32];
+    const int r = blockIdx.x;
+    const uint16_t* xr = x + (size_t)r * x_ld;
+    float acc = 0.0f;
+    for (int i = threadIdx.x * 8; i < n; i += kT * 8) {
+        float f[8];
+        ld8(xr + i, f);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc += f[j] * f[j];
+    }
+    const float total = block_sum(acc, sh);      // every thread reaches it
+    if (threadIdx.x == 0) s[r] = sqrtf(total / (float)n + eps);
+}
+
 // ---------------------------------------------------------------------------- mix_rows
 // y[r, c] = sum_i w[i] x[r k + i, c], f32 in ascending i, rounded once: one workgroup a row.
 __global__ __launch_bounds__(kT) void mix_rows_kernel(
@@ -1058,6 +1077,22 @@ extern "C" int gen_rad_table_add(const RadArgs* a, RadStream s) {
     return gen_emit(s, table_add_kernel<uint16_t>, dim3((unsigned)(ry * L)), dim3(kT), 0,
                     (const uint16_t*)x->data, (const uint16_t*)t->data, (uint16_t*)y->data,
                     (int)n, (int)L, (int)xl, (int)yl);
+}
+
+extern "C" int gen_rad_row_rms(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *sv = gen_opt(a, 1);
+    if (!x || !sv) return GEN_NO(RAD_E_INVAL);
+    if (!is_bf16(x) || sv->dtype != RAD_F32) return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    long long rx = 0, xl = 0;
+    if (!rows8(x, n, &rx, &xl) || !gen_contig(sv) || ((uintptr_t)sv->data & 3))
+        return GEN_NO(RAD_E_STRIDE);
+    /* The rows are `s`'s extent: M is declared as a range, so the operands carry the real count. */
+    const long long rows = gen_numel(sv);
+    if (rows <= 0 || rx < rows) return GEN_NO(RAD_E_SHAPE);
+    const float eps = (float)gen_getf(a, "eps", 0.0);
+    return gen_emit(s, row_rms_kernel, dim3((unsigned)rows), dim3(kT), 0,
+                    (const uint16_t*)x->data, (float*)sv->data, (int)n, eps, (int)xl);
 }
 
 extern "C" int gen_rad_mix_rows(const RadArgs* a, RadStream s) {

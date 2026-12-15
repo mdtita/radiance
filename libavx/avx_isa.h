@@ -135,7 +135,7 @@ int         avx_par_force(int threads);
     X(attn_paged)           X(attn_paged_sink)       X(attn_paged_rel)      X(attn_dense)          \
     X(attn_dense_rope)                                                                            \
     X(attn_dense_ref)       X(attn_cross)            X(attn_na3d)           X(table_add)           \
-    X(mix_rows)             X(chan_stats)            X(kv_store)            X(kv_store_streamed)   \
+    X(mix_rows)             X(chan_stats)            X(row_rms)             X(kv_store)            X(kv_store_streamed)   \
     X(kv_resolve)           X(rope)                  X(rmsnorm_kv_store)    X(rope_table)          \
     X(qk_norm_rope)         X(qsa_block_key)         X(attn_local_rel)       \
     X(qsa_score)            X(qsa_select)           X(qsa_tail_store)       X(qsa_work)           \

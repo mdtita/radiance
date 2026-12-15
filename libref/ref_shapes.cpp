@@ -1625,6 +1625,13 @@ SHAPE_FN(table_add) {
     return Opd().t(D, { M, n }).t(D, { L, n }).t(D, { M, L * n }).finish("table_add", operand, out);
 }
 
+SHAPE_FN(row_rms) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, n }).t((uint32_t)RAD_F32, { M }).finish("row_rms", operand, out);
+}
+
 SHAPE_FN(mix_rows) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n"), k = G("k");

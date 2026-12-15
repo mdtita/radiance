@@ -136,6 +136,7 @@ int gen_rad_ln_mod_quant_fp8(const RadArgs* a, RadStream stream);
 int gen_rad_ln_mod_had_quant_i8g(const RadArgs* a, RadStream stream);
 int gen_rad_gate_add(const RadArgs* a, RadStream stream);
 int gen_rad_table_add(const RadArgs* a, RadStream stream);
+int gen_rad_row_rms(const RadArgs* a, RadStream stream);
 int gen_rad_mix_rows(const RadArgs* a, RadStream stream);
 int gen_rad_chan_stats(const RadArgs* a, RadStream stream);
 int gen_rad_timestep_embed(const RadArgs* a, RadStream stream);

@@ -569,6 +569,8 @@ SIMPLE("avx_mix_rows", "mix_rows", "elem", "a weighted sum of k consecutive rows
        L(mix_rows)),
 SIMPLE("avx_chan_stats", "chan_stats", "elem", "per-channel statistics held as weights",
        DT_FLOAT, L(chan_stats)),
+SIMPLE("avx_row_rms", "row_rms", "elem", "each row's root-mean-square, f32", DT_FLOAT,
+       L(row_rms)),
 SIMPLE("avx_timestep_embed", "timestep_embed", "elem", "sinusoidal timestep embedding", DT_FLOAT,
        L(timestep_embed)),
 SIMPLE("avx_gather_rows2", "gather_rows2", "elem", "rows from two sources by a signed index",

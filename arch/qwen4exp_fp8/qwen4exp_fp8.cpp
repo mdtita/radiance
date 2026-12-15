@@ -175,6 +175,10 @@ struct Model {
     bool           gguf = false;
     GdnQ::Config gcfg{};
     MoeQ::Config moecfg{};
+    /* The shared expert's width as the checkpoint states it, before the split across ranks.
+     * `moecfg.n_ff_shared` is this rank's slice from the moment the shard is computed; the loop's
+     * site table indexes the checkpoint's factor bytes and so has to keep the container's. */
+    int64_t n_ff_shared_all = 0;
     /* The trunk's linears are int8 (LinearQ::i8), as read from the first delta-net layer's input
      * projection before the activation buffers are declared. */
     bool           trunk_i8 = false;
@@ -195,6 +199,71 @@ struct Model {
     int64_t n_rot = 0;
 
     rad_kvgroup kv_full = 0, kv_state = 0, kv_conv = 0;
+    /* One full attention cache per pass after the first, index 0 for pass 1, empty unless the step
+     * runs a looped core. The two ops are the pass's own attention and store, declared with the
+     * group so it has a consumer and issued by the pass loop (declare). */
+    struct PassCache {
+        rad_kvgroup kv       = 0;
+        rad_op      op_attn  = 0;
+        rad_op      op_store = 0;
+    };
+    std::vector<PassCache> kv_pass;
+    /* The loop adapter's own declarations (build spec section 4): the packed factor pools the
+     * loader fills, the working buffers the entry chain and the mixers run over, and the rows for
+     * both. Every buffer here is RAD_BUF_PERSIST and made concurrent, because these ops are
+     * declared after the layers that read the same activations: an arena-bound buffer whose
+     * declared uses all sit earlier in the program than its own issue would be handed to something
+     * else. Empty and inert when the deployment carries no adapter. */
+    struct LoopPlan {
+        bool   on = false;
+        int64_t HC = 0, R = 0, Mr = 0, rank16 = 0, Q = 0, core_len = 0;
+        int64_t c0 = 0, c1 = 0;   /* the looped window: layers [c0, c1) */
+        int     skipped = 0;      /* sites refused at declare, counted for the note */
+        /* The packed site table, one entry list per layer, in the order the packer packs it. The
+         * offsets are elements inside one family's pools; `n_len`/`k_len` and the rank's slice of
+         * them are NOT here -- the factors are stored full and unsharded and each block fills
+         * `n_lo`, `n_len`, `k_lo` and `k_len` from its own declared extents at its own declare, so
+         * a table entry that tried to set them would fight the block that knows better. */
+        struct Site {
+            int64_t K = 0, N = 0;           /* the container's extents, unsharded */
+            int64_t a_off = 0, b_off = 0, s_off = 0;
+            int    tag = -1;                /* 0..3 the attention's q, k, v, o; -1 the rest */
+            /* One shrink for the sites that read one activation at one K: `group` is the run's
+             * size (1 alone) and `group_slot` this site's index in it (0 the leader). The
+             * attention's q,k,v and the delta net's a,b are adjacent in the packer's order, so the
+             * leader's A operand spans `group` consecutive sites' rows at the family's pitch; the
+             * shared expert's gate and up are adjacent too. K is the container's, which is what
+             * decides equality -- the blocks narrow k_len from their own extents afterwards. */
+            int    group = 1, group_slot = 0;
+        };
+        std::vector<std::vector<Site>> sites;   /* [layer] */
+        int64_t kp_core = 0, kp_coda = 0;       /* the padded row pitch of each family's `a` */
+        int64_t sn_core = 0, sn_coda = 0;       /* the sum of N over each family */
+        int64_t coda_n = 0, rc = 0;             /* the coda family's LoRA rank */
+        /* Factor pools, one buffer per family (core/loop/loop_adapter.h's packer concatenates). */
+        rad_buf a_core = 0, b_core = 0, s_core = 0;      /* the rank-16 sites inside the core */
+        rad_buf a_coda = 0, b_coda = 0, s_coda = 0;      /* the coda's sites, one block, no pass */
+        rad_buf e_a = 0, e_b = 0, e_scale = 0;           /* the workspace entry, R = entry_rank */
+        rad_buf ws_gs = 0, ws_ga = 0;                    /* the entry's two pre-folded gates */
+        rad_buf m_a = 0, m_b = 0, m_gam = 0, m_dk1 = 0;  /* the cross-pass mixer, a core step a row */
+        rad_buf slot = 0;                                /* [rows] I32, zeros; the engine fills it */
+        /* Working buffers. `st` carries the previous pass's stream in its first half and the
+         * anchor -- the stream as it entered the core, never updated -- in its second, so one
+         * `rmsnorm_p` and one `row_rms` walk the whole thing contiguously and produce both
+         * normalised streams and both rms values in two launches. */
+        rad_buf st = 0, cat = 0, gs = 0, gn = 0, sum = 0, rs = 0, rsb = 0, ones = 0, t1 = 0;
+        rad_op op_copy = 0;        /* mul: the stream x ones, the only copy this build has */
+        rad_op op_norm = 0;        /* rmsnorm_p over [2*rows, HC] */
+        rad_op op_rms  = 0;        /* row_rms over the same, F32 out */
+        rad_op op_cast = 0;        /* F32 -> BF16, for scale_rows' BF16 `s` (see below) */
+        rad_op op_fill = 0;        /* fill: the ones row op_copy reads, once a step */
+        rad_op op_gate = 0;        /* mul: a normalised stream x one conditioning row */
+        rad_op op_add  = 0;        /* add: the two gated streams */
+        rad_op op_scl  = 0;        /* scale_rows: the blend back onto the trunk stream */
+        rad_op op_dk   = 0;        /* mul: the trunk stream x dk1, the mixer's first half */
+        rad_op op_e_sh = 0, op_e_ex = 0;   /* the entry's rank-128 pair */
+        rad_op op_m_sh = 0, op_m_ex = 0;   /* the mixer's rank-128 pair */
+    } loop;
     /* PLE lives on exactly one layer; -1 when the checkpoint has none or this build does not
      * declare that layer. */
     PleLayer    ple;
@@ -563,6 +632,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mc.n_ff_exp    = g.n_ff;
         mc.n_ff_shared = meta_int2(meta, "qwen4exp.expert_shared_feed_forward_length",
                                    "shared_expert_intermediate_size", 0);
+        m.n_ff_shared_all = mc.n_ff_shared;     /* the container's 640, pre-shard */
         /* The shared expert is split by whole fp8 scale blocks: evenly when possible, otherwise
          * as evenly as whole blocks allow, by the rank's place (shared_place). Its 640 columns are
          * five blocks: three on rank 0 and two on rank 1; at four ranks two on rank 2 and one on
@@ -897,6 +967,242 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.layers.resize((size_t)g.n_layer);
     {
         const char* pre0 = "model.language_model.layers";
+    /* ---- the loop adapter's factor pools and its site table, ahead of the layers that read them.
+     *
+     * The order of reasoning, because this is the one place in the adapter where position could
+     * quietly change the arena: every buffer declared here is `RAD_BUF_PERSIST` and marked
+     * concurrent, so its address is its own slice and its liveness is the whole program -- neither
+     * depends on where it is declared, and no op declared after it can bound it. What does depend
+     * on position is the *transient* scratch, whose extent the builder bounds by the span of the
+     * ops that declare a use of it: the entry chain's and the mixers' buffers, and each site's
+     * `lora_t`, therefore stay below, where their reads and writes sit among the layers they read.
+     * The pools being here is what makes that possible at all, since a block declares its sites'
+     * ops inside its own `declare` and needs their factor handles to do it.
+     *
+     * Nothing here runs at all without an adapter: the whole section is one `if`, and with
+     * `ctx->loop_adapter` null this declares no buffer and no group, so a plain build's graph hash
+     * is the pinned one exactly as it was before the pools moved. */
+    if (const RadLoopAdapter* la = ctx->loop_adapter; la != nullptr) {
+        Model::LoopPlan& LP = m.loop;
+        LP.HC = m.hccfg.hc * g.n_embd;
+        LP.R  = la->entry_rank;
+        LP.Mr = la->mixer_rank;
+        LP.rank16 = la->lora_rank;
+        LP.core_len = la->core_end - la->core_start;
+        LP.c0 = la->core_start;
+        LP.c1 = la->core_end;
+        LP.coda_n = std::min<int64_t>(la->coda_lora_layers, g.n_layer - la->core_end);
+        LP.rc = la->coda_lora_rank;
+        LP.Q  = la->num_passes > 1 ? la->num_passes - 1 : 0;
+        m.gcfg.loop_passes = la->num_passes;   /* the delta net's per-pass state window */
+        /* Four passes, and the four is the kernels' number rather than ours. A speculating linear
+         * group hands the recurrent update six state-index columns a pass -- three naming that
+         * pass's committed anchor and three naming its replay-factor block, the pair
+         * KVGroupPlan::state_copies carries -- and the fused conv-and-recurrent launcher those
+         * kernels are selected by resolves that row against the state's own head stride:
+         * `sidx_stride * RU_FSTR <= st_head`, at
+         * libhalo/halo_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1000 and again at
+         * libr4d/r4d_gdn_recurrent_update_k128_v128_bf16_fp32state.hip:1208, where RU_FSTR is
+         * 4 * head_v + head_k + 8 = 648 at this head geometry and st_head is head_k * head_v =
+         * 16384 for a K = V = 128 float32 state. 16384 / 648 is 25 columns and six columns a pass
+         * makes that four passes. A fifth is not a slowdown: the launcher returns RAD_E_SHAPE at
+         * the first recurrent update of the first decoded token, which is after the checkpoint is
+         * open and both cards are committed, and nothing reads worse than a shape error from inside
+         * a decode. The staged instantiation of the same kernel is stricter still
+         * (`indices_stride <= RU_TMAX`, 16, at halo :923), so two passes keep it and three and four
+         * take the general one -- correct, slower, and worth knowing before a depth is chosen for
+         * its own sake. Both constants are asserted by name in those two files, so retuning either
+         * makes this line fail to compile instead of arriving as a runtime surprise. */
+        if (la->num_passes > 4 && g.max_spec > 0) {
+            rad_note(b, "--loop-passes %lld with --num-speculative-tokens %d: a speculating looped "
+                        "core carries six recurrent-state index columns a pass and the GDN kernels "
+                        "address that row inside the state head's stride, which fits 25 columns at "
+                        "K = V = 128 -- four passes at most",
+                     (long long) la->num_passes, (int) g.max_spec);
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t lo = la->core_start, hi = la->core_end;
+        const int64_t rc = la->coda_lora_rank;
+        if (LP.HC <= 0 || LP.R <= 0 || LP.Mr <= 0 || LP.rank16 <= 0 || LP.core_len <= 0) {
+            fprintf(stderr, "radiance: qwen4exp: the adapter describes a workspace of HC %lld with "
+                            "ranks %lld/%lld/%lld over %lld core steps, none of which can be "
+                            "zero\n", (long long) LP.HC, (long long) LP.R, (long long) LP.Mr,
+                    (long long) LP.rank16, (long long) LP.core_len);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The site list, in the order the packer packs it: the core's steps in order, then the
+         * coda's LoRA'd layers in order; within a step the `linear_attn` projections, then the
+         * `self_attn` ones, then the four `mlp` ones. A delta-net step contributes five front
+         * sites, an attention step four, and both end with the same four.
+         *
+         * THE RULE, BOTH DIRECTIONS, because the two sides have now each had to be told: **the site
+         * table carries the container's extents, because it indexes the checkpoint's factor
+         * bytes** -- `b_off` and `s_off` are walk offsets into a pool the loader wrote from
+         * `lora_a`/`lora_b` as the file spells them, and `ΣN` is the packer's number, not this
+         * rank's. **What the projection weights are actually sharded on is the block's business**:
+         * each block narrows `k_lo`, `k_len`, `n_lo` and `n_len` from the widths it declared its
+         * own weights at, and `MoeQ` takes the uneven shared split from `Config::shared_lo` and
+         * `shared_hi`. So the shared expert's three sites carry the container's 640 here even
+         * though `moecfg.n_ff_shared` says 320 at tp 2 (`shared_place` and the fp8 scale-block
+         * split), and the head counts are the `_all` ones even though the projections are column-
+         * and row-sharded. `mlp.gate` is the one site replicated outright, so its container width
+         * is simply `n_expert_all`. At tp 1 the two readings coincide, which is exactly why getting
+         * this wrong survives a single-rank run and dies in `check_pack_against_declared` on the
+         * first multi-rank one. */
+        const GdnQ::Config& gc = m.gcfg;
+        const int64_t kd = gc.n_head_k_all * gc.head_k, vd = gc.n_head_v_all * gc.head_v;
+        auto sites_of = [&](int64_t l, std::vector<Model::LoopPlan::Site>& out) {
+            if (is_full_attention(l, interval)) {
+                out.push_back({ g.n_embd, 2 * g.n_head_all * g.head_dim, 0, 0, 0, 0, 3, 0 });
+                out.push_back({ g.n_embd, g.n_head_kv_all * g.head_dim, 0, 0, 0, 1, 3, 1 });
+                out.push_back({ g.n_embd, g.n_head_kv_all * g.head_dim, 0, 0, 0, 2, 3, 2 });
+                out.push_back({ g.n_head_all * g.head_dim, g.n_embd, 0, 0, 0, 3 });
+            } else {
+                out.push_back({ g.n_embd, gc.n_head_v_all, 0, 0, 0, -1, 2, 0 }); /* in_proj_a */
+                out.push_back({ g.n_embd, gc.n_head_v_all, 0, 0, 0, -1, 2, 1 }); /* in_proj_b */
+                out.push_back({ g.n_embd, 2 * kd + vd, 0, 0, 0, -1 });       /* in_proj_qkv */
+                out.push_back({ g.n_embd, vd, 0, 0, 0, -1 });                /* in_proj_z */
+                out.push_back({ vd, g.n_embd, 0, 0, 0, -1 });                /* out_proj */
+            }
+            out.push_back({ g.n_embd, m.moecfg.n_expert_all, 0, 0, 0, -1 }); /* mlp.gate */
+            out.push_back({ m.n_ff_shared_all, g.n_embd, 0, 0, 0, -1 });     /* shared down */
+            out.push_back({ g.n_embd, m.n_ff_shared_all, 0, 0, 0, -1, 2, 0 }); /* shared gate */
+            out.push_back({ g.n_embd, m.n_ff_shared_all, 0, 0, 0, -1, 2, 1 }); /* shared up   */
+        };
+        LP.sites.assign((size_t) g.n_layer, {});
+        std::vector<int64_t> core_layers, coda_layers;
+        for (int64_t l = lo; l < hi; ++l) core_layers.push_back(l);
+        for (int64_t j = 0; j < LP.coda_n; ++j) coda_layers.push_back(hi + j);
+        int n_gdn = 0, n_qsa = 0;
+        for (int64_t l : core_layers) (is_full_attention(l, interval) ? n_qsa : n_gdn)++;
+        /* The adapter's own catalogue counted these; a file and a model that disagree would pack
+         * every offset wrong, so that is refused here rather than served. */
+        if (n_gdn != la->n_core_gdn_steps || n_qsa != la->n_core_qsa_steps ||
+            LP.coda_n != la->n_coda_layers) {
+            fprintf(stderr, "radiance: qwen4exp: the adapter's catalogue is %d delta-net and %d "
+                            "attention core steps over %d coda layers, and this deployment's layers "
+                            "[%lld, %lld) at full_attention_interval %lld are %d and %d over %d; "
+                            "the file and the model have to be the same model\n",
+                    (int) la->n_core_gdn_steps, (int) la->n_core_qsa_steps,
+                    (int) la->n_coda_layers, (long long) lo, (long long) hi, (long long) interval,
+                    n_gdn, n_qsa, (int) LP.coda_n);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* Offsets. `a` is padded: every site of a family has the same row pitch, the widest K in
+         * that family, because a factor operand's pitch comes from the operand's declared strides
+         * and one pool has one stride -- which is what lets a rank read a column slice of `a` at
+         * all. `b` and `scale` are ragged and never padded: `b` is a row offset into a block of
+         * N_i * rank and `scale` a row offset into N_i, so their pitch is whatever the site needs.
+         * `b_pass_stride` is the whole family's step, `sum N * rank`, in BYTES. */
+        int64_t idx_core = 0, idx_coda = 0;
+        for (int pass = 0; pass < 2; ++pass) {   /* 0 core, 1 coda: same walk, different family */
+            /* At one pass the core has no factors at all: pass 0 runs base weights alone, so the
+             * core family is never read and the packer sends no `core_*` blob -- see the coda-only
+             * total in core/loop/loop_adapter.cpp. Listing its sites anyway would arm every core
+             * layer against `loop.core_*` pools this branch does not declare. */
+            if (pass == 0 && LP.Q == 0) continue;
+            const std::vector<int64_t>& ls = pass ? coda_layers : core_layers;
+            const int64_t rank = pass ? rc : LP.rank16;
+            for (int64_t l : ls) {
+                sites_of(l, LP.sites[(size_t) l]);
+                for (Model::LoopPlan::Site& t : LP.sites[(size_t) l]) {
+                    const int64_t si = pass ? idx_coda : idx_core;
+                    t.a_off = si * rank * (pass ? LP.kp_coda : LP.kp_core);
+                    t.b_off = (pass ? LP.sn_coda : LP.sn_core) * rank;
+                    t.s_off = pass ? LP.sn_coda : LP.sn_core;
+                    if (pass) ++idx_coda; else ++idx_core;
+                    if (pass) { LP.sn_coda += t.N; } else { LP.sn_core += t.N; }
+                    if (t.K > (pass ? LP.kp_coda : LP.kp_core)) {
+                        if (pass) LP.kp_coda = t.K; else LP.kp_core = t.K;
+                    }
+                }
+            }
+        }
+        /* Two passes over the families, because the pitch has to be known before the offsets: the
+         * first finds the widest K, the second lays the sites out at it. */
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 0 && LP.Q == 0) continue;      /* as above: one pass ships no core family */
+            const std::vector<int64_t>& ls = pass ? coda_layers : core_layers;
+            const int64_t rank = pass ? rc : LP.rank16, kp = pass ? LP.kp_coda : LP.kp_core;
+            int64_t si = 0, sn = 0;
+            for (int64_t l : ls) for (Model::LoopPlan::Site& t : LP.sites[(size_t) l]) {
+                t.a_off = si * rank * kp;
+                t.b_off = sn * rank;
+                t.s_off = sn;
+                ++si; sn += t.N;
+            }
+            if (pass) LP.sn_coda = sn; else LP.sn_core = sn;
+        }
+        auto pool = [&](const char* name, uint32_t dt, std::initializer_list<int64_t> dims) {
+            rad_buf h = decl_b(b, name, dt, dims, RAD_BUF_PERSIST);
+            if (h) rad_buf_concurrent(b, h);
+            return h;
+        };
+        int64_t n_core = 0;
+        for (int64_t l : core_layers) n_core += (int64_t) LP.sites[(size_t) l].size();
+        int64_t n_coda = 0;
+        for (int64_t l : coda_layers) n_coda += (int64_t) LP.sites[(size_t) l].size();
+        /* `a` is rank 3 [n_sites][rank][K_pitch] so the read honours a pitch; `b` is rank 1 dense,
+         * pass-major then site-major; `scale` is rank 1 dense, site-major, no pass dimension. */
+        if (LP.Q > 0 && n_core) {
+            LP.a_core  = pool("loop.core_a",  RAD_BF16, { n_core, LP.rank16, LP.kp_core });
+            LP.b_core  = pool("loop.core_b",  RAD_BF16, { LP.Q * LP.sn_core * LP.rank16 });
+            LP.s_core  = pool("loop.core_scale", RAD_F32, { LP.sn_core });
+            LP.e_a     = pool("loop.entry_a", RAD_BF16, { LP.R, 2 * LP.HC });
+            LP.e_b     = pool("loop.entry_b", RAD_BF16, { LP.HC, LP.R });
+            /* One conditioning row per EXTRA pass, `Q = T - 1`, the same extent the mixer family
+             * uses just below: pass 0 runs no entry at all, and the packer writes `Q` rows, so the
+             * uploader's byte check is what catches a disagreement here rather than a slow drift --
+             * a declared `T` against a packed `Q` refuses startup naming both sizes. The row for
+             * pass `p` is read at `p - 1`. */
+            /* Rank 1, flat, because `lora_expand`'s `scale` operand is read with `rows = n_len` at
+             * unit stride: a rank-2 pool here would keep its declared row pitch as the stride and
+             * the span would run off the end, which is what `lint_step` caught as
+             * "span past 'loop.entry_scale' (offset 0, rows 10240)". `loop.core_scale` and
+             * `loop.coda_scale` below are flat for the same reason; the byte counts are unchanged
+             * by the shape, so the uploader's check is indifferent. */
+            LP.e_scale = pool("loop.entry_scale", RAD_F32, { LP.Q * LP.HC });
+            LP.ws_gs   = pool("loop.ws_gs",   RAD_BF16, { LP.Q, LP.HC });
+            LP.ws_ga   = pool("loop.wa_1mgs", RAD_BF16, { LP.Q, LP.HC });
+            LP.m_a     = pool("loop.mix_a",   RAD_BF16, { LP.core_len, LP.Mr, LP.HC });
+            LP.m_b     = pool("loop.mix_b",   RAD_BF16, { LP.core_len, LP.HC, LP.Mr });
+            LP.m_gam   = pool("loop.gamma_scale", RAD_F32, { LP.core_len * LP.Q * LP.HC });
+            LP.m_dk1   = pool("loop.dk1",     RAD_BF16, { LP.core_len * LP.Q, LP.HC });
+        }
+        if (LP.coda_n > 0 && n_coda) {
+            LP.a_coda = pool("loop.coda_a", RAD_BF16, { n_coda, rc, LP.kp_coda });
+            LP.b_coda = pool("loop.coda_b", RAD_BF16, { LP.sn_coda * rc });
+            LP.s_coda = pool("loop.coda_scale", RAD_F32, { LP.sn_coda });
+        }
+        /* The slot array, one model-wide buffer of zeros rather than one per site: the value is a
+         * row index in [0, S) with S = 1, so every row of every pass is patched and the pass is
+         * chosen by which bytes `lora_b` points at. The engine's uploader writes zeros over a
+         * declared adapter buffer's whole extent; there is no I32 `fill` row, which is why this is
+         * a buffer and not a launch.
+         *
+         * Only when something will read it. A pass reads it through a site, so a build with no
+         * extra pass and no coda has no reader, and declaring it anyway puts a buffer in the plan
+         * that no op names -- which moves the graph fingerprint of a one-pass, coda-less view away
+         * from the plain run's while changing nothing else about it. */
+        if (LP.Q > 0 || LP.coda_n > 0) {
+            LP.slot = decl_b(b, "loop.slot.0", RAD_I32, { g.max_tok }, RAD_BUF_PERSIST);
+            if (!LP.slot) return RAD_E_INVAL;
+            rad_buf_concurrent(b, LP.slot);
+        }
+        if ((LP.Q > 0 && n_core && !LP.a_core) || (LP.coda_n > 0 && n_coda && !LP.a_coda))
+            return RAD_E_INVAL;
+        /* Whether the entry chain and the mixers exist: their factors are pass-indexed, so a
+         * single-pass build has the coda's patches and nothing else. */
+        LP.on = true;
+        rad_note(b, "loop adapter: %d passes over %lld layers from %lld; %lld core sites at pitch "
+                    "%lld (sum N %lld) and %lld coda sites at pitch %lld (sum N %lld); the core "
+                    "family steps %lld bytes a pass through `b`",
+                 la->num_passes, (long long)(LP.core_len + LP.coda_n), (long long) lo,
+                 (long long) n_core, (long long) LP.kp_core, (long long) LP.sn_core,
+                 (long long) n_coda, (long long) LP.kp_coda, (long long) LP.sn_coda,
+                 (long long)(LP.sn_core * LP.rank16 * 2));
+    }
+
         for (int64_t l = 0; l < g.n_layer; ++l) {
             if (is_full_attention(l, interval)) continue;
             RAD_ARCH_TRY(m.layers[(size_t)l].gdn.in.probe(
@@ -1015,8 +1321,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         m.a_x.q8_rot = true;
     }
-    m.b_inj = decl_b(b, nm.f("hc_inj"), g.act_dtype, {T, m.hccfg.hc});
-    m.b_inj2 = decl_b(b, nm.f("hc_inj2"), g.act_dtype, {T, m.hccfg.hc});
+    /* With an active loop adapter (T > 1 or coda LoRA layers), the last trunk layer's mixer/MoE
+     * declares per-layer transient `lora_t` scratch after its HyperConn (`hc_mix`/`hc_ffn`),
+     * while `hc_write` runs after the block and reads `hc_inj`/`hc_inj2`. Keeping both persistent
+     * when adapters are declared (64 KiB total at max_tok=4096) prevents the arena from aliasing
+     * `blk.<last>.*.lora_t` onto them while leaving plain and no-op T=1 coda-less builds identical. */
+    const bool inj_persist = ctx->loop_adapter &&
+                             (ctx->loop_adapter->num_passes > 1 || ctx->loop_adapter->coda_lora_layers > 0);
+    const int inj_kind = inj_persist ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT;
+    m.b_inj  = decl_b(b, nm.f("hc_inj"),  g.act_dtype, {T, m.hccfg.hc}, inj_kind);
+    m.b_inj2 = decl_b(b, nm.f("hc_inj2"), g.act_dtype, {T, m.hccfg.hc}, inj_kind);
 
     m.b_qg     = decl_b(b, nm.f("attn_qg"),  g.act_dtype, {T, g.n_head, 2 * g.head_dim});
     m.b_k      = decl_b(b, nm.f("attn_k"),   g.act_dtype, {T, kv_dim});
@@ -1304,6 +1618,25 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     RAD_ARCH_TRY(m.calib.begin(b, nm, g, ctx, g.n_layer, std::max(q_dim, v_dim) * g.world,
                                std::max<int64_t>(g.n_embd, std::max(q_dim, v_dim) * g.world)));
+    /* A site list entry into the LoopLora a block takes: the pool handles, the offsets, the
+     * container's extents, and the family's step through `b`. Nothing here names this rank's slice
+     * of K or N: the factors are stored full, and each block fills `k_lo`, `k_len`, `n_lo` and
+     * `n_len` from its own declared extents at its own declare. */
+    const bool loop_on = m.loop.on;
+    auto loop_site = [&](const Model::LoopPlan::Site& t, rad_buf a, rad_buf bb, rad_buf sc,
+                         int64_t rank, int64_t pass_stride, LoopLora* p) {
+        p->a = a; p->b = bb; p->scale = sc; p->slot = m.loop.slot;
+        p->a_off = t.a_off; p->b_off = t.b_off; p->s_off = t.s_off;
+        p->K = t.K; p->N = t.N; p->rank = rank;
+        p->group_n = t.group; p->group_slot = t.group_slot;
+        p->k_len = t.K; p->n_len = t.N;
+        p->t_rows = g.max_tok;
+        p->a_pitched = true;              /* every family's `a` is [n_sites][rank][K_pitch] */
+        p->b_pass_stride = pass_stride;
+    };
+    const int64_t core_pass_stride = m.loop.sn_core * m.loop.rank16 * 2;
+    const int64_t coda_pass_stride = 0;   /* the coda's blob holds one block, read at slot 0 */
+
     for (int64_t l = 0; l < g.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.full = is_full_attention(l, interval) ? 1 : 0;
@@ -1441,6 +1774,38 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             lay.attn.ar_out_take = lay.hc_mix.ar_take();
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           false, false, kArNone, lay.hc_mix.op_ar_write != 0));
+            /* The loop adapter's four `self_attn` patches, declared here rather than in a pass of
+             * their own so that the scratch the two ops need is bounded by this layer's span, and
+             * so that the block -- which alone knows its rank's K and N and where its columns start
+             * inside them -- fills `k_lo`, `k_len`, `n_lo` and `n_len` from its own projections.
+             * What comes from the table is only which bytes of the three pools are this site's. */
+            if (loop_on && !m.loop.sites[(size_t) l].empty() && is_full_attention(l, interval)) {
+                const bool core = l < m.loop.c1;
+                const int64_t rank = core ? m.loop.rank16 : m.loop.rc;
+                const int64_t kp = core ? m.loop.kp_core : m.loop.kp_coda;
+                rad_buf pa = core ? m.loop.a_core : m.loop.a_coda;
+                rad_buf pb = core ? m.loop.b_core : m.loop.b_coda;
+                rad_buf ps = core ? m.loop.s_core : m.loop.s_coda;
+                const int64_t bps = core ? core_pass_stride : coda_pass_stride;
+                LoopLora sq[4];
+                for (const Model::LoopPlan::Site& t : m.loop.sites[(size_t) l]) {
+                    if (t.tag < 0 || t.K > kp) continue;
+                    loop_site(t, pa, pb, ps, rank, bps, &sq[t.tag]);
+                }
+                /* A site wider than the family's row pitch is not this file's to work around: the
+                 * pitch is the largest K in the family, so it can only mean the pool was laid out
+                 * without this site in it. Refused, not read past. */
+                for (const Model::LoopPlan::Site& t : m.loop.sites[(size_t) l])
+                    if (t.tag >= 0 && t.K > kp) {
+                        fprintf(stderr, "radiance: layer %lld patches self_attn with a factor row "
+                                        "of %lld columns at pitch %lld: the padded pitch does not "
+                                        "cover it\n", (long long) l, (long long) t.K,
+                                (long long) kp);
+                        return RAD_E_UNSUPPORTED;
+                    }
+                RAD_ARCH_TRY(lay.attn.declare_lora_sites(b, g.max_tok, ctx->rank, sq[0], sq[1],
+                                                         sq[2], sq[3], &m.loop.skipped));
+            }
             /* The indexer, after the attention block so its ops sit where the sparse attention
              * reads them. It reads the same normed fp8 input as the projections
              * (arch/common/rad_qsa.h, docs/QSA.md). */
@@ -1492,7 +1857,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
-            RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, m.gcfg, (int)l, m.kv_state, m.kv_conv, gw, gs,
+            /* The loop adapter's five `linear_attn` patches, in a per-layer copy of the shared
+             * config because their offsets are per-layer; the shared config itself is untouched.
+             * The five entries of a delta-net step are its first five sites, in `in_proj_a`,
+             * `in_proj_b`, `in_proj_qkv`, `in_proj_z`, `out_proj` order, which is the order of the
+             * block's own `kSite` enum. */
+            GdnQ::Config gc_l = m.gcfg;
+            if (loop_on && !m.loop.sites[(size_t) l].empty() && !is_full_attention(l, interval)) {
+                const bool core = l < m.loop.c1;
+                const int64_t rank = core ? m.loop.rank16 : m.loop.rc, kp = core ? m.loop.kp_core
+                                                                                 : m.loop.kp_coda;
+                const int64_t bps = core ? core_pass_stride : coda_pass_stride;
+                int si = 0;
+                for (const Model::LoopPlan::Site& t : m.loop.sites[(size_t) l]) {
+                    if (t.tag >= 0 || si >= 5) continue;
+                    if (t.K > kp) {
+                        fprintf(stderr, "radiance: layer %lld patches linear_attn with a factor "
+                                        "row of %lld columns at pitch %lld, which the padded pitch "
+                                        "does not cover\n", (long long) l, (long long) t.K,
+                                (long long) kp);
+                        return RAD_E_UNSUPPORTED;
+                    }
+                    LoopLora p{};
+                    p.site = si++;
+                    loop_site(t, core ? m.loop.a_core : m.loop.a_coda,
+                                 core ? m.loop.b_core : m.loop.b_coda,
+                                 core ? m.loop.s_core : m.loop.s_coda, rank, bps, &p);
+                    gc_l.loop_lora.push_back(p);
+                }
+            }
+            RAD_ARCH_TRY(lay.gdn.declare(b, nm, g, gc_l, (int)l, m.kv_state, m.kv_conv, gw, gs,
                                          false, false, kArNone, lay.hc_mix.op_ar_write != 0));
         }
 
@@ -1523,6 +1917,36 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         MoeQ::Src ms{};
         ms.cfg              = m.moecfg;
+        /* The loop adapter's four `mlp` patches: the router, then the shared expert's gate, up and
+         * down. Every mlp step contributes the same four in the same order, so the last four
+         * entries of the layer's list are these, and the block's `kSite` enum is filled by name
+         * rather than by position. `router_delta` tells the block its router logits are patched
+         * after the GEMM, which is what makes the fused score-and-scatter form unusable. */
+        if (loop_on && !m.loop.sites[(size_t) l].empty()) {
+            const bool core = l < m.loop.c1;
+            const int64_t rank = core ? m.loop.rank16 : m.loop.rc, kp = core ? m.loop.kp_core
+                                                                             : m.loop.kp_coda;
+            const int64_t bps = core ? core_pass_stride : coda_pass_stride;
+            const auto& all = m.loop.sites[(size_t) l];
+            static const int kMoeSite[4] = { MoeQ::Config::kSiteGate, MoeQ::Config::kSiteShDown,
+                                             MoeQ::Config::kSiteShGate, MoeQ::Config::kSiteShUp };
+            for (size_t j = all.size() - 4; j < all.size(); ++j) {
+                const Model::LoopPlan::Site& t = all[j];
+                if (t.K > kp) {
+                    fprintf(stderr, "radiance: layer %lld patches mlp with a factor row of %lld "
+                                    "columns at pitch %lld, which the padded pitch does not "
+                                    "cover\n", (long long) l, (long long) t.K, (long long) kp);
+                    return RAD_E_UNSUPPORTED;
+                }
+                LoopLora p{};
+                p.site = kMoeSite[j - (all.size() - 4)];
+                loop_site(t, core ? m.loop.a_core : m.loop.a_coda,
+                             core ? m.loop.b_core : m.loop.b_coda,
+                             core ? m.loop.s_core : m.loop.s_coda, rank, bps, &p);
+                ms.cfg.loop_lora.push_back(p);
+            }
+            ms.cfg.router_delta = true;
+        }
         /* The expert tap can be limited to selected layers (--calib-layers, or
          * RADIANCE_CALIB_LAYERS), the MTP layer below among them. The whole-expert placement
          * m.moecfg.calib selects stays. */
@@ -1907,6 +2331,319 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "loaded");
     }
 
+    /* ---- one attention cache per looped pass, for an adapter running T > 1 passes.
+     *
+     * Each pass of a looped core owns its own rows and reads nothing another pass wrote: the
+     * design's rule for the looped window is that pass t never reads the row pass t - 1 stored
+     * (build/looped-ref/radiance_looped_design.md 4.1), the same way the recurrent state is one
+     * column per pass rather than a chain. It still cannot share `kv_attn`: its `kv_store` would
+     * land on rows of the trunk's cache that pass 0 wrote and that everything after the core --
+     * the final gather, the logits, the next step's attention -- indexes.
+     * Every pass after the first therefore gets its own full group, declared exactly as `kv_attn`
+     * is and bound to exactly the attention layers inside [core_start, core_end), so a pass's rows
+     * land in pages nothing else indexes (`kv_draft` in arch/common/rad_arch.h is the same shape
+     * of second cache).
+     *
+     * Last, after every group the trunk, the PLE layer, the indexer and the MTP head declare:
+     * rad_decl_kv_group numbers groups by insertion order, so a group inserted earlier renumbers
+     * every handle after it and moves every RAD_KV(group, layer) operand that names one. Being last
+     * moves nothing. Before the vision tower, for the other order's reason: these two ops read the
+     * trunk's shared attention activations, and after the tower they would hold those buffers live
+     * across the encoder, whose activations share the arena with everything above.
+     *
+     * Each group is followed immediately by its own `attn_paged` and then its `kv_store`, in that
+     * order and for the same reason the attention block gives: a group's block size is read back
+     * off the first op that consumes it, and the builder asks every paged group for it when it
+     * finishes, so a group declared with no attention op after it fails the build with "no op that
+     * reads this group has been declared yet" (Builder::finish_kv_groups, core/build/rad_builder).
+     * Both are issued now, from the pass loop in step_serial: `kv_store` after the pass's own
+     * projections, `attn_paged` in its place among the attention block's launches, both at the
+     * pass's rows and against this group (AttnGatedQ::step takes the pass, and the trunk's own
+     * launches are unchanged when it takes none). No ceiling on T here either: what a pass costs is a pool the block manager sizes
+     * against the memory this deployment has, which is where an impossible T belongs. */
+    if (const RadLoopAdapter* la = ctx->loop_adapter; la != nullptr && la->num_passes > 1) {
+        const int64_t lo = la->core_start, hi = la->core_end;
+        /* The entry family carries one conditioning row per EXTRA pass, `Q = T - 1`, the same
+         * extent the mixer family uses, because pass 0 runs no entry at all. The row for pass `p`
+         * is read at `p - 1`, and the packer writes exactly `Q` rows, so the uploader's byte check
+         * is what catches a disagreement here rather than a slow drift: a declared extent of `T`
+         * against a packed one of `Q` refuses startup naming both sizes. */
+        if (lo < 0 || lo >= hi || hi > g.n_layer) {
+            fprintf(stderr, "radiance: qwen4exp: the adapter loops layers [%lld, %lld) and this "
+                            "deployment declares %lld of them; the looped window has to be inside "
+                            "the model\n", (long long)lo, (long long)hi, (long long)g.n_layer);
+            return RAD_E_UNSUPPORTED;
+        }
+        std::vector<int> looped;
+        for (int64_t l = lo; l < hi; ++l)
+            if (is_full_attention(l, interval)) looped.push_back((int)l);
+        if (looped.empty()) {
+            fprintf(stderr, "radiance: qwen4exp: --loop-passes %d asks for %d attention caches of "
+                            "their own, but the looped window is layers [%lld, %lld) and at "
+                            "full_attention_interval %lld every layer in it is a delta-net layer; "
+                            "there is no attention history here for a pass to keep to itself\n",
+                    la->num_passes, la->num_passes - 1, (long long)lo, (long long)hi,
+                    (long long)interval);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The parameters come from a layer the loop actually runs, so the per-pass op is that
+         * layer's own attention op: the same page size, the same sparse row budget. */
+        const AttnGatedQ& core = m.layers[(size_t) looped.front()].attn;
+        m.kv_pass.assign((size_t) (la->num_passes - 1), Model::PassCache{});
+        for (int p = 1; p < la->num_passes; ++p) {
+            Model::PassCache& pc = m.kv_pass[(size_t) (p - 1)];
+            RadKVGroupDecl fd{};
+            fd.kind      = RAD_KV_FULL;
+            fd.dtype     = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
+            fd.n_head_kv = g.n_head_kv;
+            fd.head_dim  = g.head_dim;
+            pc.kv = rad_decl_kv_group(b, nm.f("kv_attn_p%d", p), &fd);
+            if (!pc.kv) return RAD_E_INVAL;
+            /* Resident, and that is a correctness statement here rather than a preference. A paged
+             * FULL group that is neither zero nor dense-read is a streaming candidate
+             * (core/kvstream/plan.cpp:29) and a windowed one gets mirrored (core/kvstream/mirror.cpp),
+             * and this group has no `kv_store_streamed` pair: nothing exists that could fetch a
+             * block this pass's attention needs from the host mirror, so a carved pass cache would
+             * be read as if it were whole. Declared dense-read, its carve holds every sequence's
+             * full context -- the per-pass figure the Stage 2 note gave, 1552 B per token per
+             * sequence per rank. Streaming a pass cache at all needs the streamed pair per pass,
+             * which is the other branch of that decision and is not this stage. */
+            RAD_ARCH_TRY(rad_kv_group_dense_read(b, pc.kv));
+            for (const int l : looped) RAD_ARCH_TRY(rad_bind_layer_kv(b, l, pc.kv));
+            /* As for `kv_attn`: a rank with no attention heads keeps no cache for them either. */
+            if (g.attn_zero) RAD_ARCH_TRY(rad_kv_group_zero(b, pc.kv));
+            pc.op_attn = RAD_OP(b, "attn_paged",
+                        RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
+                                   RAD_INT("head_dim", g.head_dim), RAD_INT("gqa", g.gqa()),
+                                   RAD_INT("causal", 1), RAD_INT("window", 0),
+                                   RAD_INT("n_head", g.n_head),
+                                   RAD_INT("block_size",
+                                           core.kv_block > 0 ? core.kv_block
+                                                             : (int64_t) RAD_KV_BLOCK),
+                                   RAD_INT("max_seqs", (core.qsa_sel && core.qsa_sequ)
+                                                         ? core.qsa_rows() : g.max_seqs),
+                                   RAD_INT("max_ctx", g.max_ctx),
+                                   RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                        RAD_NOWEIGHTS);
+            /* The same read set the layer's own attention declares, selection included: these rows
+             * read the indexer's page list as a sparse pass, and a buffer an op reads has to be
+             * declared as its or the arena may have taken its bytes (rad_block_attn_gated_q.h). */
+            if (pc.op_attn) {
+                const rad_buf rd[4] = { m.b_q, core.qsa_sel, core.qsa_sequ, core.qsa_nsel };
+                rad_op_reads(b, pc.op_attn, rd,
+                             (core.qsa_sel && core.qsa_sequ) ? (core.qsa_nsel ? 4 : 3) : 1);
+                rad_op_writes(b, pc.op_attn, &m.a_attn.x, 1);
+            }
+            pc.op_store = rw(b, RAD_OP(b, "kv_store",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                        RAD_INT("head_dim", g.head_dim),
+                                        RAD_INT("n_head_kv", g.n_head_kv),
+                                        RAD_INT("block_size", rad_kv_block_size(b, pc.kv)),
+                                        RAD_STR("kv_dtype", g.kv_dtype)),
+                             RAD_NOWEIGHTS),
+                         { m.b_k, m.b_v }, {});
+        }
+        /* Hand the pass groups to the layers that will run on them, and this is not a formality:
+         * `AttnGatedQ::step` picks the cache and the attention row from `pass_kv`/`n_pass_kv` and
+         * falls back to the trunk's whenever that list is empty, so a looped core whose layers were
+         * never given their passes reads and writes pass 0's attention cache from every pass while
+         * the indexer's reselect already resolves its page list against pass p's table -- two
+         * halves of one layer disagreeing, silently, with nothing in the plan to show it. Filled
+         * here rather than in the layer loop because the handles do not exist until now. */
+        if (m.kv_pass.size() > sizeof(AttnGatedQ::pass_kv) / sizeof(AttnGatedQ::PassKV))
+            return RAD_E_INVAL;
+        for (const int l : looped) {
+            AttnGatedQ& a = m.layers[(size_t) l].attn;
+            for (size_t p = 0; p < m.kv_pass.size(); ++p) {
+                a.pass_kv[p].kv       = m.kv_pass[p].kv;
+                a.pass_kv[p].op_attn  = m.kv_pass[p].op_attn;
+                a.pass_kv[p].op_store = m.kv_pass[p].op_store;
+            }
+            a.n_pass_kv = (int) m.kv_pass.size();
+        }
+        rad_note(b, "looped core: %d passes over layers [%lld, %lld]; each of the %d after the "
+                    "first keeps its own %zu-layer attention cache of %s %lld heads of %lld",
+                 la->num_passes, (long long) lo, (long long) hi, la->num_passes - 1,
+                 looped.size(), g.kv_dtype, (long long) g.n_head_kv, (long long) g.head_dim);
+    }
+
+    /* ---- the loop adapter's factors, working buffers and its two chains (build spec section 4).
+     *
+     * Every declaration below is gated on the adapter being present, and the ones whose factors
+     * carry a pass dimension on T > 1 as well. With `ctx->loop_adapter` null this section declares
+     * no buffer, no op, no operand and no group, which is what keeps a plain run's graph hash the
+     * pinned one.
+     *
+     * The buffers are persistent and concurrent rather than transient. The arena bounds a
+     * transient by the ops that declare a use of it, and these ops are all declared here, after
+     * every layer that touches the same trunk activations; a transient bounded by the wrong span
+     * would be handed to the vision tower, and one bounded by nothing is assumed program-live,
+     * which is only accidental. Persistent is not shared at all, and the whole set is the size
+     * this section's final note prints: a few tens of megabytes against a trunk whose per-step
+     * activations are the same order.
+     *
+     * The reference's entry blend (the workspace entry in the training-side layers.py) is
+     *
+     *     out = af + gs_eff * (s_hat - af) + gm_eff * delta,
+     *     s_hat = norm_s(sf) rescaled to the magnitude of af,
+     *
+     * with `af` the stream as it stands at the head of a pass and `sf` the stream as it entered the
+     * core, taken once and never updated -- `af` is the anchor at `layers.py:154` and `modeling_
+     * looped_qwen4_exp.py:891`, `sf` is the running `m_prev`, refreshed at the head of every pass.
+     * The packer folds the state gate and the norm weight into two conditioning rows -- `ws_gs` =
+     * gs_eff * norm_s and `ws_ga` = (1 - gs_eff) alone, no norm gain: `na` is an input to `delta`
+     * and is not in the blend -- so the blend is two muls, an add and one scale by the anchor's own
+     * rms: four elementwise rows and a `row_rms`, no weighted norm and no gate operand anywhere.
+     * `s_hat` and `af` differ in that one is normalised and the other is not, and one scale by the
+     * anchor's rms serves both: `rmsnorm_p` is weightless, so `row_rms(af) * rmsnorm_p(af)` is
+     * `af`, and the same scale rescaled `norm_s(sf)` into `s_hat`. Two launches for what the
+     * reference does in four. The mixer is the same shape
+     * without the blend: one mul by `dk1`, a rank-128 shrink of the *previous* pass's normalised
+     * stream (the row every core step of a pass reads, so it is computed once a pass, above) and
+     * its expand. */
+    if (const RadLoopAdapter* la = ctx->loop_adapter; la != nullptr) {
+        const int64_t rows = g.max_tok;
+        Model::LoopPlan& LP = m.loop;
+        LP.HC = m.hccfg.hc * g.n_embd;
+        LP.R  = la->entry_rank;
+        LP.Mr = la->mixer_rank;
+        LP.rank16 = la->lora_rank;
+        LP.core_len = la->core_end - la->core_start;
+        LP.c0 = la->core_start;
+        LP.c1 = la->core_end;
+        LP.Q  = la->num_passes > 1 ? la->num_passes - 1 : 0;
+        m.gcfg.loop_passes = la->num_passes;   /* as above: the delta net's per-pass window */
+        if (LP.HC <= 0 || LP.R <= 0 || LP.Mr <= 0 || LP.rank16 <= 0 || LP.core_len <= 0) {
+            fprintf(stderr, "radiance: qwen4exp: the adapter describes a workspace of HC %lld with "
+                            "ranks %lld/%lld/%lld over %lld core steps, none of which can be "
+                            "zero\n", (long long) LP.HC, (long long) LP.R, (long long) LP.Mr,
+                    (long long) LP.rank16, (long long) LP.core_len);
+            return RAD_E_UNSUPPORTED;
+        }
+        auto work = [&](const char* name, uint32_t dt, std::initializer_list<int64_t> dims) {
+            /* RAD_BUF_TRANSIENT, the same lifetime the trunk's own wide stream has at
+             * `h_wide`: every one of these is written and read inside one step, and liveness
+             * sees that because each read is a recorded operand of an op in this step. They were
+             * RAD_BUF_PERSIST, which kept about 600 MiB a card out of the KV pool at
+             * `max-num-batched-tokens` 4096 -- the loop's scratch is wide because the stream is
+             * HC = 4 x hidden, so the cost of getting this wrong is a fifth of the token cache
+             * and the expert tier's share of what is left. The only thing that made persistence
+             * look necessary is that these buffers are touched once a pass rather than once a
+             * step; that is a liveness question the planner answers from the operand lists, and
+             * the step lint in `arch_test` re-reads every one of those operands and fails on a
+             * use it cannot see declared. Nothing outside a step reads any of them: the factors
+             * the checkpoint
+             * sends are the `loop.` namespace, and those stay persistent because the upload
+             * fills them once. */
+            rad_buf h = decl_b(b, name, dt, dims, RAD_BUF_TRANSIENT);
+            if (h) rad_buf_concurrent(b, h);
+            return h;
+        };
+        if (LP.Q > 0) {
+            const uint32_t AD = g.act_dtype;
+            /* `loopwk.`, not `loop.`: the `loop.` prefix is the factor namespace, the names
+             * core/loop/loop_adapter.cpp folds from the checkpoint and Engine::loop_upload matches
+             * against the declared buffers, and a scratch this file invents for itself has no place
+             * in it -- a `loop.st` in that namespace reads, to the uploader, like a factor the file
+             * never sent. Everything under this prefix is transient working space for the entry and
+             * the mixers and no other component names it. */
+            LP.st   = work("loopwk.st",   AD, { rows, 2 * LP.HC });
+            LP.cat  = work("loopwk.cat",  AD, { rows, 2 * LP.HC });
+            LP.gs   = work("loopwk.gs",   AD, { rows, LP.HC });
+            LP.gn   = work("loopwk.gn",   AD, { rows, LP.HC });
+            LP.sum  = work("loopwk.sum",  AD, { rows, LP.HC });
+            LP.t1   = work("loopwk.t1", RAD_F32, { rows, std::max(LP.R, LP.Mr) });
+            LP.rs   = work("loopwk.rs", RAD_F32, { rows });
+            LP.rsb  = work("loopwk.rsb", AD, { rows });
+            LP.ones = work("loopwk.ones", AD, { LP.HC });
+            if (!LP.st || !LP.cat || !LP.gs || !LP.gn || !LP.sum || !LP.t1 || !LP.rs || !LP.rsb ||
+                !LP.ones) return RAD_E_INVAL;
+            /* `fill` once a step: `hc_enter` broadcasts a narrow vector into the wide stream, so it
+             * cannot copy the stream itself, and the vocabulary has no copy row -- a mul by a row of
+             * ones is the copy. */
+            LP.op_fill = rw(b, RAD_OP(b, "fill",
+                            RAD_PARAMS(RAD_RANGE("M", 1, 1), RAD_INT("n", LP.HC),
+                                       RAD_STR("dtype", g.dtype), RAD_F64("value", 1.0)),
+                            RAD_NOWEIGHTS), {}, { LP.ones });
+            LP.op_copy = rw(b, RAD_OP(b, "mul",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", LP.HC),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS), { m.b_h, LP.ones }, { LP.st });
+            LP.op_norm = rw(b, RAD_OP(b, "rmsnorm_p",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", LP.HC),
+                                       RAD_F64("eps", 1e-6), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS), { LP.st }, { LP.cat });
+            LP.op_rms  = rw(b, RAD_OP(b, "row_rms",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", LP.HC),
+                                       RAD_F64("eps", 1e-6), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS), { LP.st }, { LP.rs });
+            /* `scale_rows` reads its per-row scale in the stream's own dtype (BF16), while
+             * `row_rms` writes F32, so the rms crosses through a narrowing row. The cost is real
+             * and named: the reference holds the per-stream scale in F32 and applies it there, and
+             * this build applies it at BF16, about 4e-3 relative. Stage 4 parity watches it. */
+            LP.op_cast = cast_op(b, rows, 1, "f32", "bf16", LP.rs, LP.rsb);
+            LP.op_gate = rw(b, RAD_OP(b, "mul",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", LP.HC),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS), { LP.cat, LP.ws_gs, LP.ws_ga }, { LP.gs, LP.gn });
+            LP.op_add  = rw(b, RAD_OP(b, "add",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", LP.HC),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS), { LP.gs, LP.gn }, { LP.sum });
+            LP.op_scl  = rw(b, RAD_OP(b, "scale_rows",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", LP.HC),
+                                       RAD_STR("act", "none"), RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS), { LP.sum, LP.rsb }, { m.b_h });
+            LP.op_dk   = rw(b, RAD_OP(b, "mul",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", LP.HC),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_NOWEIGHTS), { m.b_h, LP.m_dk1 }, { m.b_h });
+            /* The entry's and the mixer's rank-128 pairs. `lora_expand`'s `y` is the trunk stream
+             * itself -- the buffer the previous row wrote, read-modify-written in place; it may
+             * alias nothing else, and never the scratch `t` or a factor (rad_abi.h's operand
+             * descriptor carries no alias flag, so nothing enforces it). */
+            const rad_buf es_r[3] = { LP.cat, LP.slot, LP.e_a };
+            const rad_buf es_w[1] = { LP.t1 };
+            LP.op_e_sh = RAD_OP(b, "lora_shrink",
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("K", 2 * LP.HC),
+                                    RAD_INT("R", LP.R), RAD_INT("S", 1),
+                                    RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS);
+            if (!LP.op_e_sh) return RAD_E_INVAL;
+            rad_op_reads(b, LP.op_e_sh, es_r, 3);
+            rad_op_writes(b, LP.op_e_sh, es_w, 1);
+            const rad_buf ex_r[5] = { LP.t1, LP.slot, LP.e_b, LP.e_scale, m.b_h };
+            LP.op_e_ex = RAD_OP(b, "lora_expand",
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", LP.HC),
+                                    RAD_INT("R", LP.R), RAD_INT("S", 1),
+                                    RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS);
+            if (!LP.op_e_ex) return RAD_E_INVAL;
+            rad_op_reads(b, LP.op_e_ex, ex_r, 5);
+            rad_op_writes(b, LP.op_e_ex, &m.b_h, 1);
+            const rad_buf ms_r[3] = { LP.cat, LP.slot, LP.m_a };
+            LP.op_m_sh = RAD_OP(b, "lora_shrink",
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("K", LP.HC),
+                                    RAD_INT("R", LP.Mr), RAD_INT("S", 1),
+                                    RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS);
+            if (!LP.op_m_sh) return RAD_E_INVAL;
+            rad_op_reads(b, LP.op_m_sh, ms_r, 3);
+            rad_op_writes(b, LP.op_m_sh, es_w, 1);
+            const rad_buf mx_r[5] = { LP.t1, LP.slot, LP.m_b, LP.m_gam, m.b_h };
+            LP.op_m_ex = RAD_OP(b, "lora_expand",
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", LP.HC),
+                                    RAD_INT("R", LP.Mr), RAD_INT("S", 1),
+                                    RAD_STR("dtype", g.dtype)), RAD_NOWEIGHTS);
+            if (!LP.op_m_ex) return RAD_E_INVAL;
+            rad_op_reads(b, LP.op_m_ex, mx_r, 5);
+            rad_op_writes(b, LP.op_m_ex, &m.b_h, 1);
+        }
+        LP.on = true;
+        rad_note(b, "loop adapter: %d passes over %lld core layers; the entry chain and the "
+                    "per-step mixers are declared, %lld bytes a pass through the core family's "
+                    "`b`; %d sites skipped at tp %d",
+                 la->num_passes, (long long) LP.core_len,
+                 (long long) (LP.sn_core * LP.rank16 * 2), LP.skipped, g.world);
+    }
+
     /* The vision tower, last: an encoder pass issues nothing else, so its activations share the
      * arena with every buffer above. Its weight groups start past every text layer and the MTP
      * head. */
@@ -2171,7 +2908,14 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         wflush();
         hcn.read_pieces(c, T, batch->ckpt_cut);
     };
-    for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) {
+    /* One decoder layer, at a depth in the looped core. `pass` is the adapter's three-way rule
+     * (rad_block_loop_lora.h): -1 outside the core, where a coda layer's rank-16 sites apply; 0
+     * the core's first pass, base weights alone; p >= 1 an extra pass, which reads its own
+     * attention cache, re-makes its page list against its own table, and adds its sites at factor
+     * block p - 1. With no adapter every layer runs at -1 and the issue stream is the one this
+     * function issued before the adapter existed, because a block with no declared sites issues
+     * nothing at any pass. */
+    auto layer_body = [&](int64_t li, int pass) {
         const Layer& l = m.layers[(size_t)li];
         /* Before the attention connection reads the stream, which is where the reference puts it. */
         if (li == m.ple_layer) { wflush(); m.ple.step(c, batch); }
@@ -2190,20 +2934,41 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
              * front, beside the attention's own, and the three launches behind it ride behind the
              * attention's (QsaSide) instead of holding its projections back in turn: -0.3% to
              * -0.8% a step on chain 3 with coupling at tp 2. */
-            if (m.qsa_defer && T <= kPrefetchRows && batch->phase == RAD_PHASE_DECODE &&
-                l.qsa.deferrable(batch, use, qsa_first)) {
+            /* `pass <= 0` first, and it is load-bearing: the deferred shape's side launches store
+             * this layer's indexer keys and tail, which are one cache per (sequence, layer) shared
+             * by the trunk, every pass and the coda, so an extra pass taking this branch would
+             * overwrite what pass 0 wrote for every reader after it -- and it would select nothing,
+             * leaving its attention on the trunk's page ids. */
+            if (pass <= 0 && m.qsa_defer && T <= kPrefetchRows &&
+                batch->phase == RAD_PHASE_DECODE && l.qsa.deferrable(batch, use, qsa_first)) {
                 QsaSide sd{c, &l.qsa, batch};
                 const SideOps so{QsaSide::at, &sd};
                 l.qsa.step_proj(c, l.attn.w.h, batch);
-                l.attn.step(c, batch, true, nullptr, &so);
+                l.attn.step(c, batch, true, nullptr, &so, pass);
                 sd.flush();
+            } else if (pass >= 1) {
+                /* An extra pass does not run the indexer: its keys and tail are one cache per
+                 * (sequence, layer), shared with the trunk and the coda, and re-storing them would
+                 * overwrite what pass 0 wrote for every reader after this one. What the pass does
+                 * need is its own page list -- `qsa_select` again over its own block table and its
+                 * own lengths, into the same three buffers its attention reads -- because the
+                 * trunk's selection names pages of the trunk's cache, which this pass's attention
+                 * has never seen. One launch, and none at all where the attention reads the table
+                 * itself (QsaIndexer::kQsaUnread). */
+                const RadKVGroupBatch* pb = kv_batch(batch, m.kv_pass[(size_t) (pass - 1)].kv);
+                if (l.qsa.on() && use != kQsaUnread && pb && pb->block_table)
+                    l.qsa.reselect(c, batch, pb, pcu);
+                l.attn.step(c, batch, true, nullptr, nullptr, pass);
             } else {
                 l.qsa.step(c, l.attn.w.h, batch, pcu, use, qsa_first);
-                l.attn.step(c, batch);
+                l.attn.step(c, batch, true, nullptr, nullptr, pass);
             }
-            if (l.qsa.on()) qsa_first = false;
+            if (l.qsa.on() && pass <= 0) qsa_first = false;
         }
-        else        l.gdn.step(c, batch);
+        /* The feed-forward's sites wait on MoeQ::step's own `pass` (rad_block_moe_q.h carries none
+         * yet); until it lands its four sites per step are issued by nothing, and the note at the
+         * end of declare says so. */
+        else        l.gdn.step(c, batch, true, nullptr, pass);
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         /* The router's weight, read beside the write's reduction and the read behind it. */
         if (batch->phase == RAD_PHASE_DECODE)
@@ -2213,13 +2978,80 @@ static void step_serial(RadCtx* c, const RadBatch* batch, Model& m, const int32_
         wdefer(l.hc_mix);
         if (!wfuse) dbg_resid(c, (int)li, "mix", g.n_embd, m.b_h, m.a_x.x);
         rd(l.hc_ffn);
-        l.mlp.step(c, batch);
+        l.mlp.step(c, batch, false, pass);
         wdefer(l.hc_ffn);
         /* The request's control vector, on the stream the write just finished. */
         if (l.proj.steered()) wflush();
         l.proj.step(c, batch, 0, T);
         if (!wfuse) dbg_resid(c, (int)li, "ffn", g.n_embd, m.b_h, m.a_x.x);
+    };
+
+    if (!(m.loop.on && m.loop.Q > 0)) {
+        for (int64_t li = 0; li < (int64_t)m.layers.size(); ++li) layer_body(li, -1);
+        wflush();
+        return;
     }
+
+    const int64_t HC = m.loop.HC;
+    /* The prelude: the layers before the core, at -1, exactly as a plain run runs them. */
+    for (int64_t li = 0; li < m.loop.c0; ++li) layer_body(li, -1);
+    wflush();
+    /* The workspace's two anchors, both the stream as it enters the core. There is no copy row in
+     * the vocabulary and `hc_enter` broadcasts a narrow vector rather than copying a wide one, so
+     * the copy is a mul by a row of ones, filled once here and read by every copy below. */
+    RAD_ISSUE_N(c, m.loop.op_fill, 1, RAD_B(m.loop.ones));
+    RAD_ISSUE_N(c, m.loop.op_copy, T, brows(m.b_h, T), RAD_B(m.loop.ones),
+                bcol(m.loop.st, 0, HC, T));
+    RAD_ISSUE_N(c, m.loop.op_copy, T, brows(m.b_h, T), RAD_B(m.loop.ones),
+                bcol(m.loop.st, HC, HC, T));
+    /* Pass 0: the core's layers, base weights alone, into the trunk's caches. */
+    for (int64_t i = 0; i < m.loop.core_len; ++i) layer_body(m.loop.c0 + i, 0);
+    for (int p = 1; p <= m.loop.Q; ++p) {
+        wflush();
+        RAD_ISSUE_N(c, m.loop.op_copy, T, brows(m.b_h, T), RAD_B(m.loop.ones),
+                    bcol(m.loop.st, 0, HC, T));
+        RAD_ISSUE_N(c, m.loop.op_norm, T, bcol(m.loop.st, 0, HC, T), bcol(m.loop.cat, 0, HC, T));
+        RAD_ISSUE_N(c, m.loop.op_norm, T, bcol(m.loop.st, HC, HC, T),
+                    bcol(m.loop.cat, HC, HC, T));
+        RAD_ISSUE_N(c, m.loop.op_rms, T, bcol(m.loop.st, HC, HC, T), brows(m.loop.rs, T));
+        RAD_ISSUE_N(c, m.loop.op_cast, T, brows(m.loop.rs, T), brows(m.loop.rsb, T));
+        RAD_ISSUE_N(c, m.loop.op_gate, T, bcol(m.loop.cat, 0, HC, T),
+                    brow_slice(m.loop.ws_gs, p - 1, 1, HC), brows(m.loop.gs, T));
+        RAD_ISSUE_N(c, m.loop.op_gate, T, bcol(m.loop.cat, HC, HC, T),
+                    brow_slice(m.loop.ws_ga, p - 1, 1, HC), brows(m.loop.gn, T));
+        RAD_ISSUE_N(c, m.loop.op_add, T, brows(m.loop.gs, T), brows(m.loop.gn, T),
+                    brows(m.loop.sum, T));
+        RAD_ISSUE_N(c, m.loop.op_scl, T, brows(m.loop.sum, T), brow_slice(m.loop.rsb, 0, T, 1),
+                    RAD_NONE, brows(m.b_h, T));
+        RAD_ISSUE_N(c, m.loop.op_e_sh, T, brows(m.loop.cat, T), RAD_NONE,
+                    brow_slice(m.loop.slot, 0, T, 1), RAD_B(m.loop.e_a),
+                    brow_slice(m.loop.t1, 0, T, m.loop.R));
+        RAD_ISSUE_N(c, m.loop.op_e_ex, T, brow_slice(m.loop.t1, 0, T, m.loop.R),
+                    brow_slice(m.loop.slot, 0, T, 1), RAD_B(m.loop.e_b),
+                    RAD_B_N(m.loop.e_scale, (int64_t) (p - 1) * HC, HC), brows(m.b_h, T));
+        for (int64_t i = 0; i < m.loop.core_len; ++i) {
+            wflush();
+            RAD_ISSUE_N(c, m.loop.op_dk, T, brows(m.b_h, T),
+                        brow_slice(m.loop.m_dk1, i * m.loop.Q + (p - 1), 1, HC),
+                        brows(m.b_h, T));
+            RadOperand ma = RAD_B(m.loop.m_a);
+            ma.offset = i * m.loop.Mr * HC;
+            ma.rows   = 1;                       /* one slot of the pool: its own [Mr][HC] */
+            RadOperand mb = RAD_B(m.loop.m_b);
+            mb.offset = i * m.loop.Mr * HC;
+            mb.rows   = 1;
+            RAD_ISSUE_N(c, m.loop.op_m_sh, T, bcol(m.loop.cat, 0, HC, T), RAD_NONE,
+                        brow_slice(m.loop.slot, 0, T, 1), ma,
+                        brow_slice(m.loop.t1, 0, T, m.loop.Mr));
+            RAD_ISSUE_N(c, m.loop.op_m_ex, T, brow_slice(m.loop.t1, 0, T, m.loop.Mr),
+                        brow_slice(m.loop.slot, 0, T, 1), mb,
+                        RAD_B_N(m.loop.m_gam, (i * m.loop.Q + (p - 1)) * HC, HC),
+                        brows(m.b_h, T));
+            layer_body(m.loop.c0 + i, p);
+        }
+    }
+    /* The coda: the layers past the core, at -1, with their own rank-16 sites at factor block 0. */
+    for (int64_t li = m.loop.c1; li < (int64_t)m.layers.size(); ++li) layer_body(li, -1);
     wflush();
 }
 
@@ -2273,8 +3105,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool pid_serial =
         m.cvec_has_pid &&
         (batch->phase != RAD_PHASE_PREFILL || batch->n_tok_decode > 0 || batch->control_vector != 0);
-    if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
-    else                                step_serial(c, batch, m, pcu);
+    /* A looped core is never pipelined: a pass reads the state and the attention rows the pass
+     * before it wrote, which holds only while every issue stays ordered on one lane. */
+    if ((m.loop.on && m.loop.Q > 0) || pid_serial || !pipelined(m, T))
+        step_serial(c, batch, m, pcu);
+    else
+        step_pipelined(c, batch, m, pcu);
 
     /* On a trunk step, output_hc is row-independent and nothing after it reads `a_x.x` unless a
      * DFlash2 tap or lm_head calibration site reads the final layer. Skip output_hc when no rows
@@ -2429,6 +3265,14 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * the connection reads cut their pieces at the checkpoint (HyperConn::read_pieces), so the
      * rows before it read what a chunk ending there reads. */
     out->ckpt_snap_ok = 1;
+    /* The looped core: declare() declares the adapter's factor buffers and every launch the entry
+     * mixer, the per-step mixers and the extra passes need (and the per-pass attention caches of
+     * Stage 2), and step_serial runs the passes in the order the reference does. The factors come
+     * out of the container under the names declare bound, so this says only that the arch knows
+     * the adapter's geometry well enough to declare the factors and issue the passes; a container
+     * without them fails at the engine's name lookup, not here. The probe is outside graph_hash,
+     * so this cannot move a recorded graph. */
+    out->loop_adapter_ok = 1;
     return RAD_OK;
 }
 

@@ -419,6 +419,23 @@ foreach(t ${RAD_TESTS})
         target_compile_definitions(${n} PRIVATE RAD_NEMOTRON_TEST_AVX=1)
       endif()
     endif()
+    if(n STREQUAL "arch_test")
+      # The looped cases (flashnext_the_declared_loop_factors_are_the_ones_the_adapter_folds) declare
+      # Flash-Next against the recording builder and fold the published checkpoint in the same
+      # process. The two tables -- the `loop.*` buffers the plugin declares and the bytes
+      # core/loop/loop_adapter.cpp packs from `ckpt_final.*` -- only mean anything side by side, and
+      # `check_pack_against_declared` is what Engine::loop_upload runs between them before its first
+      # copy, so the test runs the same call rather than a transcription of it. The fold reads a
+      # safetensors file and nothing else: its closure is the loader, its reader, the two factor
+      # helpers it calls (the rotated-A fold and the shared-weight view) and the JSON DOM, and none of
+      # them reaches core/build/, so the fake ABI stays the only `rad_decl_*` in the binary.
+      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/core/loop/loop_adapter.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/share.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/format/encoding.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/lora/lora.cpp)
+      target_link_libraries(${n} PRIVATE rad_json rad_simd)
+    endif()
   elseif(n STREQUAL "r3d_iqr_test")
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libr3d/r3d_iqr_layout.cpp
                              ${CMAKE_SOURCE_DIR}/libr3d/r3dh_iqr_layout.cpp)
