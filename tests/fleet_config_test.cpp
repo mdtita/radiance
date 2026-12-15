@@ -1214,4 +1214,19 @@ TEST(yaml_alias_bomb_deep_nesting_and_nonfinite_numbers_are_refused) {
     CHECK(meta.at("big").is_number_float());
 }
 
+TEST(the_fleet_config_accepts_loop_adapter_and_loop_passes_and_refuses_passes_alone) {
+    fleet::FleetConfig fc;
+    CHECK_EQ(yload("models:\n  a:\n    model: /m/a.rad\n"
+                   "    loop-adapter: /m/loop\n    loop-passes: 3\n"
+                   "  b:\n    model: /m/b.rad\n", &fc), RAD_OK);
+    REQUIRE_EQ(fc.models.size(), 2u);
+    CHECK_EQ(fc.models[0].cfg.loop_adapter, std::string("/m/loop"));
+    CHECK_EQ(fc.models[0].cfg.loop_passes, 3);
+    CHECK_EQ(fc.models[0].cfg.given.at("--loop-adapter"), "models.a.loop-adapter");
+    CHECK(fc.models[1].cfg.loop_adapter.empty());
+    CHECK_EQ(fc.models[1].cfg.loop_passes, 1);
+    /* Depth without the adapter is the same refusal through the file. */
+    CHECK(refused("models:\n  a:\n    model: /m/a.rad\n    loop-passes: 2\n"));
+}
+
 RAD_TEST_MAIN()

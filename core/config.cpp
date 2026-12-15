@@ -643,6 +643,23 @@ const std::vector<ConfigOpt>& config_opts() {
                 "the hub revision -- a branch, tag, full commit sha or refs/pr/N --\n"
                 "a repo id is fetched at; default the repo's moving main branch",
                 &Config::model_revision, "the repo's main branch"),
+        opt_str("--loop-adapter", "PATH",
+                "the Looped-Qwen3.8-Flash-Next adapter: a directory holding\n"
+                "ckpt_final.json and ckpt_final.safetensors, or the\n"
+                ".safetensors file itself. Unset -- the default -- loads no\n"
+                "looped adapter, and with it the coda LoRAs the adapter\n"
+                "carries on the layers past the loop are not served",
+                &Config::loop_adapter),
+        /* 8 is the published checkpoint's max_passes; the loader reads the real extent from the
+         * sidecar's conditioning tensors and refuses a T past it, so this bound is the catalogue's,
+         * not a licence to ask for more than one checkpoint can answer. */
+        opt_int("--loop-passes", "N",
+                "passes T through the looped core, 1 to 8; needs\n"
+                "--loop-adapter. The adapter conditions its mixers on the pass,\n"
+                "and its tensors hold max_passes - 1 of them, so 8 is the\n"
+                "ceiling and the loader re-reads it from the sidecar. 1, the\n"
+                "default, takes no extra pass and still serves the adapter",
+                &Config::loop_passes, 1, 8),
         opt_str("--radiance-home", "DIRS",
                 "where kernels/, architectures/ and quantizers/ live; several\n"
                 "homes separated by ':' are searched in order, the first winning",
@@ -1891,6 +1908,23 @@ int config_parse(int argc, char** argv, Config* c) {
         }
         c->n_spec = c->spec_ngram;
     }
+
+    /* The looped adapter is the feature's switch and the pass count is its depth: T reads the
+     * adapter's own core, so a count with no adapter counts passes through nothing. 1 is a served
+     * depth, so even that one needs the adapter. */
+    if (c->given.count("--loop-passes") && c->loop_adapter.empty()) {
+        RAD_ERR("--loop-passes %d with --loop-adapter unset: the passes run through the looped core "
+                "of the adapter's checkpoint, and none is loaded; give --loop-adapter PATH, or "
+                "leave --loop-passes out", c->loop_passes);
+        return RAD_E_INVAL;
+    }
+    /* More than one pass through the looped core and a speculative window are served together:
+     * every pass keeps its own committed state and its own replay-factor block, named by its own
+     * columns of the state_index row (KVGroupPlan::state_copies, KVManager::state_index_row). What
+     * still cannot be served is a drafter whose proposals are verified as a tree -- the per-pass
+     * cache declares no tree form, so that pairing is refused at bring-up, where the drafter's form
+     * is known rather than here where only the flag is. Only a window named on the line reached
+     * this point anyway: `auto` resolves once the container is open. */
 
     /* KL mode: exactly one direction, each with the inputs it reads. */
     if (!c->kld_record.empty() && !c->kld_ref.empty()) {

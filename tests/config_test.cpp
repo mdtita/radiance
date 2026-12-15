@@ -667,6 +667,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
     static const std::map<std::string, std::vector<std::string>> v = {
         { "--model", { "/m/y.rad" } }, { "--download-dir", { "/d" } },
         { "--model-revision", { "v1.2" } },
+        { "--loop-adapter", { "/m/loop" } },
+        { "--loop-passes", { "3", "--loop-adapter", "/m/loop" } },
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
         { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
@@ -2260,6 +2262,91 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+/* --loop-adapter names a directory holding ckpt_final.json and ckpt_final.safetensors, or the
+ * .safetensors file itself, and unset means nothing of it is loaded. Its pass count is bounded by
+ * the conditioning tensors' extent, and 1 is a served depth rather than the off state -- the coda
+ * LoRAs past the loop apply at 1 -- so the adapter, not the count, is the switch. */
+TEST(the_loop_adapter_is_a_model_source_and_its_passes_are_one_to_eight) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.loop_adapter.empty());
+    CHECK_EQ(d.loop_passes, 1);
+    Config c;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop" }, &c), RAD_OK);
+    CHECK_EQ(c.loop_adapter, std::string("/m/loop"));
+    CHECK_EQ(c.loop_passes, 1);                 /* loaded, no extra pass, still not off */
+    Config f;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop/ckpt_final.safetensors", "--loop-passes", "8" },
+                   &f), RAD_OK);
+    CHECK_EQ(f.loop_adapter, std::string("/m/loop/ckpt_final.safetensors"));
+    CHECK_EQ(f.loop_passes, 8);
+    Config one;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "1" }, &one), RAD_OK);
+    CHECK_EQ(one.loop_passes, 1);
+    CHECK_EQ(one.given.at("--loop-passes"), std::string("command line"));
+    {
+        LogGuard lg;
+        /* 0 is no pass at all, and past 8 the checkpoint has no conditioning row to read. */
+        for (const char* bad : { "0", "9", "70", "-1", "8x", "12k", "1.5", "high", "" }) {
+            Config e;
+            CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", bad }, &e),
+                     RAD_E_INVAL);
+        }
+        /* A pass count names a looped core, and only the adapter loads one -- at any depth, 1
+         * included, since at 1 it is the adapter that applies the coda LoRAs. */
+        for (const char* t : { "1", "2", "8" }) {
+            const std::string log = stderr_of([&] { parse_fresh({ "--loop-passes", t }); });
+            CHECK(has(log, "--loop-passes"));
+            CHECK(has(log, "--loop-adapter"));
+        }
+    }
+}
+
+/* More than one pass through the looped core and a speculative window are served together: each
+ * pass keeps its own committed state and its own replay-factor block, named by its own columns of
+ * the state row (KVGroupPlan::state_copies, KVManager::state_index_row), so the parse carries both
+ * numbers and plans nothing. What is still refused is the pairing this pair cannot serve -- a tree
+ * drafter -- and that is a bring-up decision, because only the container says whether the drafter
+ * is a tree. `auto` remains a window the line did not name: it resolves once the container is open. */
+TEST(loop_passes_above_one_carry_a_speculative_window_the_line_named) {
+    Config both;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "2",
+                     "--num-speculative-tokens", "5" }, &both), RAD_OK);
+    CHECK_EQ(both.loop_passes, 2);
+    CHECK_EQ(both.n_spec, 5);
+    Config deep;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "8",
+                     "--num-speculative-tokens", "1" }, &deep), RAD_OK);
+    CHECK_EQ(deep.loop_passes, 8);
+    CHECK_EQ(deep.n_spec, 1);
+    /* Each flag keeps its own bound and nothing else: the depth is bounded here, the window is
+     * bounded at bring-up against the drafter and the conv window, and the pair is not a bound. */
+    CHECK_EQ(parse_fresh({ "--loop-adapter", "/m/loop", "--loop-passes", "9",
+                           "--num-speculative-tokens", "5" }), RAD_E_INVAL);
+    Config wide;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "2",
+                     "--num-speculative-tokens", "64" }, &wide), RAD_OK);
+    CHECK_EQ(wide.n_spec, 64);
+    /* One pass, and no window, are the two runs that were already served. */
+    Config one;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "1",
+                     "--num-speculative-tokens", "5" }, &one), RAD_OK);
+    CHECK_EQ(one.n_spec, 5);
+    Config off;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3",
+                     "--num-speculative-tokens", "0" }, &off), RAD_OK);
+    CHECK_EQ(off.n_spec, 0);
+    Config unsaid;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3" }, &unsaid), RAD_OK);
+    CHECK_EQ(unsaid.n_spec, -1);         /* unsaid, so unsaid here too */
+    Config auto_spec;
+    CHECK_EQ(parse({ "--loop-adapter", "/m/loop", "--loop-passes", "3",
+                     "--num-speculative-tokens", "auto" }, &auto_spec), RAD_OK);
+    CHECK_EQ(auto_spec.n_spec, -1);
+    /* A loop depth without the adapter it would run is still refused, window or no window. */
+    CHECK_EQ(parse_fresh({ "--loop-passes", "2", "--num-speculative-tokens", "5" }), RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

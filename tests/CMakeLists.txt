@@ -39,8 +39,9 @@ set(RAD_SUITE_CORE_TESTS
     config_test cputail_test cvec_test diag_test diagnose_test engine_base_refill_test
     engine_memory_guard_test engine_quiet_test fleet_config_test gguf_pair_test gpu_family_test hostbench_test
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
-    kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
-    plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test)
+    kv_window_test loop_adapter_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test
+    plugin_options_test plugin_test shard_auto_test share_test spechub_wiring_test systemone_test
+    xstats_test yarn_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
@@ -228,6 +229,7 @@ set(RAD_TEST_CPU_BUDGET_tokenizer_test 20)  # the reference encoder over every c
 set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s with the batched-tower case
 set(RAD_TEST_CPU_BUDGET_device_test 30)  # on a card, the paging and remap cases spin in stream waits: ~10 s; with no card (the image's test stage) they copy, write and compare on the host: 17-19 s
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
+set(RAD_TEST_CPU_BUDGET_loop_adapter_test 8)  # 5.9 s CPU with published checkpoint present, 0.2 s when skipped
 
 # Binaries whose OpenMP team is busy for most of their run, so a parallel ctest counts them as a
 # team's worth of slots rather than one.

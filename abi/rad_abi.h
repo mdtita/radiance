@@ -20,7 +20,7 @@ extern "C" {
  * (rad_abi_layout.h), so two layouts given one number are refused as well. A new optional export
  * (e.g. rad_plugin_reference, rad_plugin_option_count) is not a change of shape: a plugin without it
  * gets the default. */
-#define RAD_ABI_VERSION 50u
+#define RAD_ABI_VERSION 51u
 /* Extra encoder feature planes carried with each request. */
 #define RAD_ENCODER_MAX_AUX 4
 /* Maximum rank (directions per layer) a control vector package may carry. */
