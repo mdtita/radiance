@@ -127,6 +127,21 @@ struct Deps {
     };
     ControlVectorSwitch control_vector;
 
+    /* The looped core's adapter (--loop-adapter), as the server sees it: the same shape of switch
+     * as control_vector above. Both are null when the deployment runs no adapter, which is what
+     * keeps the field out of /stats and the gauges out of /metrics; with one loaded the engine
+     * wires both. Nothing here reloads the model. */
+    struct LoopAdapterSwitch {
+        std::function<bool()>        available;
+        std::function<std::string()> json;
+        /* The same facts as plain numbers, for /metrics: a scrape must not parse JSON to read one
+         * gauge. Null with no adapter, which is what keeps the family unissued. */
+        std::function<int64_t()>     passes;
+        std::function<int64_t()>     vram_bytes;
+        std::function<int64_t()>     bridges_skipped;
+    };
+    LoopAdapterSwitch loop_adapter;
+
     /* Disaggregated prefill (docs/DISAGG.md), as the server sees its engine's part in it. A
      * decode end names the model that computes its prompts and says what it wants brought for a
      * prompt (`range`: the blocks of [from, to), false for "not this one"); a prefill end hands

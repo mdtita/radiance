@@ -45,6 +45,7 @@ export function ModelPage({ id, tab, model }: { id: string; tab: Tab; model: Fle
             <TabsList>{tabs.map(([t, label]) => <TabsTrigger key={t} value={t} className="px-3">{label}</TabsTrigger>)}</TabsList>
           </Tabs>
           <div className="flex flex-wrap gap-1.5">
+            {s?.loop_adapter?.available && <span className="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground">T={s.loop_adapter.passes}</span>}
             {DOES.filter(([k]) => model?.capabilities?.[k]).map(([k, label]) => <span key={k} className="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground">{label}</span>)}
             {model && shown === "performance" && <HardwareSwitch />}
           </div>

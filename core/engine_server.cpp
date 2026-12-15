@@ -373,6 +373,18 @@ int Engine::run_server() {
             };
         }
     }
+    /* The looped core's switch: `available` gates the dashboard's badge and the metrics
+     * gauges, and `json` is the object above. Both are wired only when an adapter loaded, so
+     * a deployment without the feature leaves the field out of every surface. */
+    if (loop_adapter_.tensor_count() > 0) {
+        d.loop_adapter.available       = [this] { return loop_adapter_.tensor_count() > 0; };
+        d.loop_adapter.json            = [this] { return loop_adapter_json(); };
+        d.loop_adapter.passes          = [this] { return (int64_t)loop_adapter_passes(); };
+        d.loop_adapter.vram_bytes      = [this] { return (int64_t)loop_adapter_vram_bytes(); };
+        d.loop_adapter.bridges_skipped = [this] {
+            return (int64_t)loop_adapter_skipped_bridges();
+        };
+    }
 
     /* An embedding model serves /v1/embeddings and no chat. Its named prompts are the checkpoint's
      * sentence-transformers configuration (`sentence_transformers.prompts.*`); a `messages` input
